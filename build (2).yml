@@ -1,0 +1,905 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+      - name: Generate project
+        run: |
+          mkdir -p $(dirname app/build.gradle)
+          cat > app/build.gradle <<'EOF_SIEMA'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+              id 'com.chaquo.python'
+          }
+          android {
+              namespace 'pl.siema.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'pl.siema.app'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+                  python { version "3.11" }
+              }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_SIEMA'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
+                  <service android:name=".ClickService" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Bridge.kt)
+          cat > app/src/main/java/pl/siema/app/Bridge.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.media.Image
+
+          // Funkcje wywolywane z Pythona (siema.py)
+          object Bridge {
+              @Volatile var svc: OverlayService? = null
+              @Volatile var pkg = ""
+              @Volatile var wheel: Wheel? = null
+              @Volatile var W = 0
+              @Volatile var H = 0
+              private val lock = Any()
+              private var img: Image? = null
+
+              fun setFrame(i: Image) = synchronized(lock) {
+                  try { img?.close() } catch (_: Exception) {}
+                  img = i
+              }
+
+              fun release() = synchronized(lock) {
+                  try { img?.close() } catch (_: Exception) {}
+                  img = null
+              }
+
+              @JvmStatic fun pixel(x: Int, y: Int): IntArray? = synchronized(lock) {
+                  val i = img
+                  if (i == null || x < 0 || y < 0 || x >= W || y >= H) null
+                  else {
+                      val p = i.planes[0]
+                      val o = y * p.rowStride + x * p.pixelStride
+                      val b = p.buffer
+                      intArrayOf(b.get(o).toInt() and 255, b.get(o + 1).toInt() and 255, b.get(o + 2).toInt() and 255)
+                  }
+              }
+
+              @JvmStatic fun tap(x: Double, y: Double) {
+                  if (ClickService.fg == pkg) ClickService.inst?.tap(x.toFloat(), y.toFloat())
+              }
+
+              @JvmStatic fun swipe(x1: Double, y1: Double, x2: Double, y2: Double, ms: Int) {
+                  if (ClickService.fg == pkg)
+                      ClickService.inst?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), ms.toLong())
+              }
+
+              @JvmStatic fun width(): Int = W
+              @JvmStatic fun height(): Int = H
+              @JvmStatic fun foreground(): String = ClickService.fg
+              @JvmStatic fun toast(s: String) { svc?.toast(s) }
+              @JvmStatic fun error(s: String) { svc?.setStatus("⚠ " + s); svc?.toast(s) }
+              @JvmStatic fun button(text: String, cb: Runnable): Int = svc?.addButton(text, cb) ?: -1
+              @JvmStatic fun label(text: String): Int = svc?.addLabel(text) ?: -1
+              @JvmStatic fun setText(id: Int, text: String) { svc?.setViewText(id, text) }
+              @JvmStatic fun autoWheel(p: DoubleArray) { wheel = Wheel(W, H, p.toList()) }
+              @JvmStatic fun stopWheel() { wheel = null }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/ClickService.kt)
+          cat > app/src/main/java/pl/siema/app/ClickService.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          class ClickService : AccessibilityService() {
+              companion object {
+                  @Volatile var inst: ClickService? = null
+                  @Volatile var fg = "" // pakiet aplikacji aktualnie na ekranie
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              override fun onServiceConnected() { inst = this }
+              override fun onUnbind(intent: Intent?): Boolean { inst = null; return super.onUnbind(intent) }
+              override fun onInterrupt() {}
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  val p = e?.packageName?.toString() ?: return
+                  if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                      p != packageName && p != "com.android.systemui") fg = p
+              }
+
+              fun tap(x: Float, y: Float) = main.post {
+                  val p = Path().apply { moveTo(x, y) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 20)).build()
+                  dispatchGesture(g, null, null)
+              }
+
+              fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) = main.post {
+                  val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, maxOf(ms, 1L))).build()
+                  dispatchGesture(g, null, null)
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/MainActivity.kt)
+          cat > app/src/main/java/pl/siema/app/MainActivity.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.ViewOutlineProvider
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val BG = Color.parseColor("#0F0F1A"); private val CARD = Color.parseColor("#1B1B2E")
+              private val ACCENT = Color.parseColor("#8B5CF6"); private val GRAY = Color.parseColor("#8E8EA8")
+              private var pkg = ""
+              private var editor: EditText? = null
+
+              private fun bg(c: Int, r: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+              private fun tv(t: String, sp: Float, c: Int, bold: Boolean = false) = TextView(this).apply {
+                  text = t; textSize = sp; setTextColor(c); if (bold) typeface = Typeface.DEFAULT_BOLD
+              }
+              private fun btn(t: String, c: Int, w: Float = 1f, f: () -> Unit) = tv(t, 14f, Color.WHITE, true).apply {
+                  gravity = Gravity.CENTER; background = bg(c, 16); setPadding(dp(6), dp(14), dp(6), dp(14))
+                  setOnClickListener { f() }
+                  layoutParams = LinearLayout.LayoutParams(0, -2, w).apply { setMargins(dp(4), dp(10), dp(4), 0) }
+              }
+              private fun page() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); setPadding(dp(18), dp(44), dp(18), dp(12))
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = BG; window.navigationBarColor = BG
+                  showMenu()
+              }
+
+              private fun showMenu() {
+                  pkg = ""
+                  stopService(Intent(this, OverlayService::class.java))
+                  val root = page()
+                  val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  val logo = ImageView(this).apply {
+                      setImageResource(R.mipmap.ic_launcher); scaleType = ImageView.ScaleType.CENTER_CROP
+                      background = bg(CARD, 16); outlineProvider = ViewOutlineProvider.BACKGROUND; clipToOutline = true
+                  }
+                  head.addView(logo, LinearLayout.LayoutParams(dp(60), dp(60)))
+                  val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
+                  titles.addView(tv("SiemaApp", 28f, Color.WHITE, true))
+                  titles.addView(tv("Wybierz aplikację do automatyzacji", 14f, GRAY))
+                  head.addView(titles); root.addView(head)
+                  val search = EditText(this).apply {
+                      hint = "Szukaj aplikacji…"; setHintTextColor(GRAY); setTextColor(Color.WHITE)
+                      background = bg(CARD, 14); setPadding(dp(16), dp(12), dp(16), dp(12)); setSingleLine()
+                  }
+                  root.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18); bottomMargin = dp(10) })
+                  val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val pm = packageManager
+                  val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                      .map { Triple(it.loadLabel(pm).toString(), it.activityInfo.packageName, it.loadIcon(pm)) }
+                      .filter { it.second != packageName }.sortedBy { it.first.lowercase() }
+
+                  fun fill(q: String) {
+                      list.removeAllViews()
+                      apps.filter { it.first.contains(q, true) }.forEach { (name, p, icon) ->
+                          val has = Store.has(this, p)
+                          val card = LinearLayout(this).apply {
+                              gravity = Gravity.CENTER_VERTICAL; background = bg(CARD, 18)
+                              setPadding(dp(14), dp(12), dp(14), dp(12))
+                              addView(ImageView(this@MainActivity).apply { setImageDrawable(icon) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                              addView(LinearLayout(this@MainActivity).apply {
+                                  orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                                  addView(tv(name, 16f, Color.WHITE, true))
+                                  addView(tv(if (has) "● ma skrypt" else p, 12f, if (has) ACCENT else GRAY))
+                              })
+                              setOnClickListener { showEditor(p, name) }
+                          }
+                          list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                      }
+                  }
+                  fill("")
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { fill(s.toString()) }
+                      override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                  })
+                  setContentView(root)
+              }
+
+              private fun showEditor(p: String, name: String) {
+                  pkg = p
+                  val root = page()
+                  root.addView(tv(name, 24f, Color.WHITE, true))
+                  root.addView(tv("Wklej własny kod Python. Dotknij ?, żeby zobaczyć dostępne funkcje (przyciski na ekranie, tapnięcia, odczyt kolorów).", 13f, GRAY)
+                      .apply { setPadding(0, dp(6), 0, dp(12)) })
+                  editor = EditText(this).apply {
+                      setText(Store.load(this@MainActivity, p)); hint = "# tu wklej kod Python…"; setHintTextColor(GRAY)
+                      typeface = Typeface.MONOSPACE; textSize = 12f
+                      setTextColor(Color.rgb(200, 255, 220)); background = bg(CARD, 14); gravity = Gravity.TOP
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                  }
+                  root.addView(editor, LinearLayout.LayoutParams(-1, 0, 1f))
+                  val row = LinearLayout(this)
+                  row.addView(btn("Zapisz", Color.parseColor("#2D2D4A")) { save(); toast("Zapisano") })
+                  row.addView(btn("Przykład", Color.parseColor("#2D2D4A")) { editor!!.setText(Store.EXAMPLE) })
+                  row.addView(btn("?", Color.parseColor("#2D2D4A"), 0.5f) { help() })
+                  row.addView(btn("▶ Uruchom", ACCENT, 1.3f) { run() })
+                  root.addView(row)
+                  setContentView(root)
+              }
+
+              private fun help() {
+                  AlertDialog.Builder(this).setTitle("Funkcje w kodzie").setMessage(
+                      "tap(x, y) – klik (piksele)\n" +
+                      "tapf(fx, fy) – klik (ułamki ekranu 0..1)\n" +
+                      "swipe(x1, y1, x2, y2, ms) – przesunięcie\n" +
+                      "pixel(x, y) – kolor (r, g, b) z ekranu\n" +
+                      "size() – (szerokość, wysokość)\n" +
+                      "button(\"tekst\", funkcja) – przycisk na ekranie\n" +
+                      "label(\"tekst\") → id, set_text(id, \"tekst\")\n" +
+                      "toast(\"tekst\"), sleep(s), running(), foreground()\n" +
+                      "auto_wheel() – gotowy bot koła z Playout\n\n" +
+                      "Klikanie działa tylko gdy wybrana aplikacja jest na ekranie. Przycisk STOP przerywa kod."
+                  ).setPositiveButton("OK", null).show()
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              private fun save() = Store.save(this, pkg, editor!!.text.toString())
+
+              private fun run() {
+                  save()
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Zezwól na wyświetlanie nad innymi aplikacjami")
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return
+                  }
+                  if (ClickService.inst == null) {
+                      toast("Włącz SiemaApp w Ułatwieniach dostępu")
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); return
+                  }
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 7)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(rq: Int, rc: Int, data: Intent?) {
+                  super.onActivityResult(rq, rc, data)
+                  if (rq == 7 && rc == RESULT_OK && data != null) {
+                      startForegroundService(Intent(this, OverlayService::class.java)
+                          .putExtra("code", rc).putExtra("data", data).putExtra("pkg", pkg))
+                      packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() { if (pkg.isNotEmpty()) showMenu() else super.onBackPressed() }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/OverlayService.kt)
+          cat > app/src/main/java/pl/siema/app/OverlayService.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.DisplayMetrics
+          import android.view.*
+          import android.view.WindowManager.LayoutParams as LP
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.chaquo.python.PyObject
+          import com.chaquo.python.Python
+          import com.chaquo.python.android.AndroidPlatform
+          import java.util.concurrent.atomic.AtomicInteger
+
+          class OverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var py: PyObject
+              private lateinit var ht: HandlerThread
+              private lateinit var h: Handler
+              private val ui = Handler(Looper.getMainLooper())
+              private var proj: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vd: VirtualDisplay? = null
+              private var panel: LinearLayout? = null
+              private var startBtn: TextView? = null
+              private var statusTv: TextView? = null
+              private var userBox: LinearLayout? = null
+              private lateinit var plp: LP
+              private val views = HashMap<Int, View>()
+              private val nextId = AtomicInteger(1)
+              @Volatile private var running = false
+              private var shown = true
+              private val t0 = System.nanoTime()
+              private var W = 0
+              private var H = 0
+              private var pkg = ""
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i == null) { stopSelf(); return START_NOT_STICKY }
+                  pkg = i.getStringExtra("pkg") ?: ""
+                  fg()
+                  if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+                  py = Python.getInstance().getModule("runner")
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  ht = HandlerThread("siema").also { it.start() }
+                  h = Handler(ht.looper)
+                  val dm = DisplayMetrics()
+                  @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm)
+                  W = dm.widthPixels; H = dm.heightPixels
+                  Bridge.svc = this; Bridge.pkg = pkg; Bridge.W = W; Bridge.H = H; Bridge.wheel = null
+                  val data: Intent = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra("data", Intent::class.java)!!
+                  else @Suppress("DEPRECATION") i.getParcelableExtra("data")!!
+                  proj = getSystemService(MediaProjectionManager::class.java).getMediaProjection(i.getIntExtra("code", 0), data)
+                  proj!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, h)
+                  reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 2)
+                  vd = proj!!.createVirtualDisplay("siema", W, H, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, h)
+                  reader!!.setOnImageAvailableListener({ onFrame(it) }, h)
+                  addViews()
+                  toggle()
+                  return START_NOT_STICKY
+              }
+
+              private fun fg() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("siema", "SiemaApp", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "siema").setContentTitle("SiemaApp dziala")
+                      .setSmallIcon(android.R.drawable.ic_media_play).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  else startForeground(1, n)
+              }
+
+              private fun pill(t: String, color: Int, onClick: () -> Unit) = TextView(this).apply {
+                  text = t; textSize = 15f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+                  background = GradientDrawable().apply { setColor(color); cornerRadius = dp(20).toFloat() }
+                  setPadding(dp(16), dp(10), dp(16), dp(10)); setOnClickListener { onClick() }
+              }
+
+              private fun addViews() {
+                  val gray = 0xFF3A3A55.toInt()
+                  val handle = pill("⠿", gray) {}
+                  startBtn = pill("▶ START", 0xFF8B5CF6.toInt()) { toggle() }
+                  val close = pill("✕", gray) { stopSelf() }
+                  val gap = { LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) } }
+                  val row = LinearLayout(this).apply {
+                      addView(handle); addView(startBtn, gap()); addView(close, gap())
+                  }
+                  statusTv = TextView(this).apply {
+                      textSize = 12f; setTextColor(Color.WHITE); maxWidth = dp(260); visibility = View.GONE
+                      background = GradientDrawable().apply { setColor(0xCC000000.toInt()); cornerRadius = dp(10).toFloat() }
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                  }
+                  userBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(row)
+                      addView(statusTv, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
+                      addView(userBox)
+                  }
+                  plp = LP(-2, -2, LP.TYPE_APPLICATION_OVERLAY,
+                      LP.FLAG_NOT_FOCUSABLE or LP.FLAG_LAYOUT_IN_SCREEN or LP.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START; x = dp(12); y = dp(90)
+                  }
+                  var dx = 0f; var dy = 0f; var sx = 0; var sy = 0
+                  handle.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = plp.x; sy = plp.y }
+                          MotionEvent.ACTION_MOVE -> {
+                              plp.x = sx + (e.rawX - dx).toInt(); plp.y = sy + (e.rawY - dy).toInt()
+                              wm.updateViewLayout(panel, plp)
+                          }
+                      }
+                      true
+                  }
+                  wm.addView(panel, plp)
+              }
+
+              // ---- UI wywolywane z Pythona ----
+              fun toast(s: String) { ui.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() } }
+
+              fun setStatus(t: String) = ui.post {
+                  statusTv?.text = t; statusTv?.visibility = if (t.isEmpty()) View.GONE else View.VISIBLE
+              }
+
+              fun addButton(text: String, cb: Runnable): Int {
+                  val id = nextId.getAndIncrement()
+                  ui.post {
+                      val v = pill(text, 0xFF2D6CDF.toInt()) { cb.run() }
+                      views[id] = v
+                      userBox?.addView(v, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
+                  }
+                  return id
+              }
+
+              fun addLabel(text: String): Int {
+                  val id = nextId.getAndIncrement()
+                  ui.post {
+                      val v = TextView(this).apply {
+                          this.text = text; textSize = 13f; setTextColor(Color.WHITE); maxWidth = dp(260)
+                          background = GradientDrawable().apply { setColor(0xCC000000.toInt()); cornerRadius = dp(10).toFloat() }
+                          setPadding(dp(10), dp(6), dp(10), dp(6))
+                      }
+                      views[id] = v
+                      userBox?.addView(v, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
+                  }
+                  return id
+              }
+
+              fun setViewText(id: Int, text: String) { ui.post { (views[id] as? TextView)?.text = text } }
+
+              private fun clearUser() { views.clear(); userBox?.removeAllViews() }
+
+              // ---- start / stop skryptu ----
+              private fun toggle() {
+                  if (!running) {
+                      clearUser(); Bridge.wheel = null; setStatus("")
+                      running = true; startBtn?.text = "■ STOP"
+                      try { py.callAttr("start", Store.load(this, pkg)) }
+                      catch (e: Exception) { setStatus("⚠ " + e.message) }
+                  } else {
+                      running = false; startBtn?.text = "▶ START"
+                      Bridge.wheel = null
+                      try { py.callAttr("stop") } catch (_: Exception) {}
+                      clearUser()
+                  }
+              }
+
+              private fun onFrame(r: ImageReader) {
+                  val img = r.acquireLatestImage() ?: return
+                  try {
+                      val inT = ClickService.fg == pkg
+                      if (inT != shown) {
+                          shown = inT
+                          ui.post { panel?.visibility = if (inT) View.VISIBLE else View.GONE }
+                      }
+                      val wl = Bridge.wheel
+                      if (running && inT && wl != null) {
+                          val pl = img.planes[0]
+                          val t = (System.nanoTime() - t0) / 1e9
+                          if (wl.step(pl.buffer, pl.rowStride, pl.pixelStride, t)) ClickService.inst?.tap(wl.tapX, wl.tapY)
+                      }
+                  } catch (e: Exception) {
+                      Bridge.error("kolo: " + e.message)
+                  } finally {
+                      Bridge.setFrame(img)
+                  }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  try { py.callAttr("stop") } catch (_: Exception) {}
+                  try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  Bridge.svc = null; Bridge.wheel = null; Bridge.release()
+                  vd?.release(); reader?.close(); proj?.stop(); ht.quitSafely()
+                  super.onDestroy()
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Store.kt)
+          cat > app/src/main/java/pl/siema/app/Store.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.content.Context
+          import java.io.File
+
+          fun Context.dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+          object Store {
+              const val DEFAULT = ""
+
+              const val EXAMPLE = """# Przyklad SiemaApp - zastap wlasnym kodem.
+          # Kod klika tylko gdy wybrana aplikacja jest na ekranie.
+
+          status = label("Gotowy")
+          licznik = 0
+
+          def klik():
+              global licznik
+              tapf(0.5, 0.76)
+              licznik += 1
+              set_text(status, "Klikniec: " + str(licznik))
+
+          button("Kliknij raz", klik)
+
+          def auto():
+              while running():
+                  tapf(0.5, 0.76)
+                  sleep(1.0)
+
+          button("Auto-klik co 1s", auto)
+
+          # Gotowy bot do kola z Playout (sam wykrywa strefe i klika):
+          button("Kolo Playout", lambda: auto_wheel())
+          """
+
+              private fun label(c: Context, pkg: String): String = try {
+                  c.packageManager.getApplicationLabel(c.packageManager.getApplicationInfo(pkg, 0)).toString()
+              } catch (e: Exception) { "" }
+
+              private fun f(c: Context, pkg: String) = File(c.filesDir, "scripts/$pkg.py")
+              fun has(c: Context, pkg: String) = f(c, pkg).let { it.exists() && it.readText().isNotBlank() }
+              fun load(c: Context, pkg: String): String = f(c, pkg).takeIf { it.exists() }?.readText() ?: DEFAULT
+              fun save(c: Context, pkg: String, code: String) {
+                  val file = f(c, pkg); file.parentFile?.mkdirs(); file.writeText(code)
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Wheel.kt)
+          cat > app/src/main/java/pl/siema/app/Wheel.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import java.nio.ByteBuffer
+          import kotlin.math.*
+
+          // Automatyczne wykrywanie: fioletowy pierscien, jasna strefa na nim i ciemna wskazowka.
+          class Wheel(private val W: Int, private val H: Int, p: List<Double>) {
+              private val cx = p[0] * W
+              private val cy = p[1] * H
+              private val rr = p[2] * W
+              private val nr = p[3] * W
+              val tapX = (p[4] * W).toFloat()
+              val tapY = (p[5] * H).toFloat()
+              private val lead = p[6] / 1000.0
+              private val cd = p[7] / 1000.0
+
+              private val N = 360
+              private val cs = DoubleArray(N) { cos(2 * PI * it / N) }
+              private val sn = DoubleArray(N) { sin(2 * PI * it / N) }
+              private val m = DoubleArray(N)          // jak stale dany kat jest "nie fioletowy"
+              private val radii = doubleArrayOf(nr, nr * 0.85)
+              private var lastA = Double.NaN
+              private var lastT = 0.0
+              private var omega = 0.0
+              private var prevD = Double.NaN
+              private var lastClick = -10.0
+
+              private var buf: ByteBuffer? = null
+              private var rs = 0
+              private var ps = 0
+              private var g = 0
+              private var b = 0
+
+              private fun px(x: Double, y: Double): Boolean {
+                  val xi = x.toInt(); val yi = y.toInt()
+                  if (xi < 0 || yi < 0 || xi >= W || yi >= H) return false
+                  val o = yi * rs + xi * ps
+                  g = buf!!.get(o + 1).toInt() and 255
+                  b = buf!!.get(o + 2).toInt() and 255
+                  return true
+              }
+
+              private fun wrap(a: Double): Double {
+                  var d = a
+                  while (d > PI) d -= 2 * PI
+                  while (d < -PI) d += 2 * PI
+                  return d
+              }
+
+              fun step(bf: ByteBuffer, rowStride: Int, pixStride: Int, t: Double): Boolean {
+                  buf = bf; rs = rowStride; ps = pixStride
+
+                  // 1) pierscien: fioletowy czy nie (strefa i kolko sa jasne)
+                  var pc = 0
+                  for (i in 0 until N) {
+                      val ok = px(cx + rr * cs[i], cy + rr * sn[i])
+                      val isP = ok && g < 140 && b > g + 35
+                      val isN = ok && !isP && g >= 150
+                      if (isP) pc++
+                      m[i] = m[i] * 0.97 + (if (isN) 0.03 else 0.0)
+                  }
+                  if (pc < N * 0.35) { // kola nie widac
+                      m.fill(0.0); lastA = Double.NaN; prevD = Double.NaN; return false
+                  }
+
+                  // 2) strefa = najdluzszy ciagly lup katow, ktore stale sa nie-fioletowe
+                  var s0 = -1
+                  for (i in 0 until N) if (m[i] <= 0.7) { s0 = i; break }
+                  if (s0 < 0) return false
+                  var run = 0; var start = 0; var bestLen = 0; var bestStart = 0
+                  for (k in 1..N) {
+                      val i = (s0 + k) % N
+                      if (m[i] > 0.7) {
+                          if (run == 0) start = i
+                          run++
+                          if (run > bestLen) { bestLen = run; bestStart = start }
+                      } else run = 0
+                  }
+                  if (bestLen < 8) return false
+                  val zAng = 2 * PI * (((bestStart + (bestLen - 1) / 2.0) % N) / N)
+
+                  // 3) wskazowka = ciemne piksele na okregu wewnatrz pierscienia
+                  var sx = 0.0; var sy = 0.0; var cnt = 0
+                  for (rad in radii) for (i in 0 until N) {
+                      if (px(cx + rad * cs[i], cy + rad * sn[i]) && g < 110) { sx += cs[i]; sy += sn[i]; cnt++ }
+                  }
+                  if (cnt == 0 || cnt > 80) { lastA = Double.NaN; prevD = Double.NaN; return false }
+                  val a = atan2(sy, sx)
+
+                  // 4) predkosc katowa i przewidywanie
+                  val dt = t - lastT
+                  omega = if (!lastA.isNaN() && dt > 0 && dt < 0.25) 0.6 * omega + 0.4 * (wrap(a - lastA) / dt) else 0.0
+                  lastA = a; lastT = t
+
+                  val deg = wrap(a + omega * lead - zAng) * 180 / PI
+                  val cross = !prevD.isNaN() && prevD * deg <= 0 && abs(prevD - deg) < 60
+                  prevD = deg
+                  if (cross && abs(deg) < 25 && t - lastClick > cd) { lastClick = t; return true }
+                  return false
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/python/runner.py)
+          cat > app/src/main/python/runner.py <<'EOF_SIEMA'
+          import threading
+          import siema
+
+
+          def _run(code):
+              ns = {"__name__": "__main__"}
+              for k in siema.__all__:
+                  ns[k] = getattr(siema, k)
+              try:
+                  exec(compile(code, "skrypt", "exec"), ns)
+              except siema.Stopped:
+                  pass
+              except BaseException:
+                  siema.report()
+
+
+          def start(code):
+              siema._stop_now()
+              siema._reset()
+              threading.Thread(target=_run, args=(code,), daemon=True).start()
+
+
+          def stop():
+              siema._stop_now()
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/python/siema.py)
+          cat > app/src/main/python/siema.py <<'EOF_SIEMA'
+          import sys
+          import threading
+          import time
+          from java import dynamic_proxy, jarray, jclass, jdouble
+          from java.lang import Runnable
+
+          _B = jclass("pl.siema.app.Bridge")
+          _stop = threading.Event()
+
+
+          class Stopped(BaseException):
+              pass
+
+
+          def _chk():
+              if _stop.is_set():
+                  raise Stopped()
+
+
+          def running():
+              return not _stop.is_set()
+
+
+          def sleep(s):
+              end = time.time() + s
+              while True:
+                  _chk()
+                  left = end - time.time()
+                  if left <= 0:
+                      return
+                  time.sleep(min(0.01, left))
+
+
+          def tap(x, y):
+              _chk()
+              _B.tap(float(x), float(y))
+
+
+          def tapf(fx, fy):
+              w, h = size()
+              tap(fx * w, fy * h)
+
+
+          def swipe(x1, y1, x2, y2, ms=300):
+              _chk()
+              _B.swipe(float(x1), float(y1), float(x2), float(y2), int(ms))
+
+
+          def pixel(x, y):
+              a = _B.pixel(int(x), int(y))
+              return None if a is None else (a[0], a[1], a[2])
+
+
+          def size():
+              return (_B.width(), _B.height())
+
+
+          def toast(t):
+              _B.toast(str(t))
+
+
+          def foreground():
+              return _B.foreground()
+
+
+          def report():
+              et, ev, tb = sys.exc_info()
+              line = getattr(ev, "lineno", None) if isinstance(ev, SyntaxError) else None
+              while tb:
+                  if tb.tb_frame.f_code.co_filename == "skrypt":
+                      line = tb.tb_lineno
+                  tb = tb.tb_next
+              msg = "%s: %s" % (et.__name__, ev)
+              if line:
+                  msg = "linia %d: %s" % (line, msg)
+              _B.error(msg)
+
+
+          def _guard(fn):
+              try:
+                  fn()
+              except Stopped:
+                  pass
+              except BaseException:
+                  report()
+
+
+          class _Cb(dynamic_proxy(Runnable)):
+              def __init__(self, fn):
+                  super().__init__()
+                  self.fn = fn
+
+              def run(self):
+                  threading.Thread(target=_guard, args=(self.fn,), daemon=True).start()
+
+
+          def button(text, fn):
+              return _B.button(str(text), _Cb(fn))
+
+
+          def label(text=""):
+              return _B.label(str(text))
+
+
+          def set_text(i, text):
+              _B.setText(int(i), str(text))
+
+
+          def auto_wheel(center_x=0.5, center_y=0.468, ring_r=0.34, needle_r=0.23,
+                         tap_x=0.5, tap_y=0.76, lead_ms=40, cooldown_ms=1200):
+              vals = [center_x, center_y, ring_r, needle_r, tap_x, tap_y, lead_ms, cooldown_ms]
+              _B.autoWheel(jarray(jdouble)([float(v) for v in vals]))
+
+
+          def stop_wheel():
+              _B.stopWheel()
+
+
+          def _stop_now():
+              _stop.set()
+
+
+          def _reset():
+              _stop.clear()
+
+
+          __all__ = ["running", "sleep", "tap", "tapf", "swipe", "pixel", "size", "toast", "foreground",
+                     "button", "label", "set_text", "auto_wheel", "stop_wheel", "Stopped"]
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/res/values/strings.xml)
+          cat > app/src/main/res/values/strings.xml <<'EOF_SIEMA'
+          <resources>
+              <string name="app_name">SiemaApp</string>
+              <string name="acc_desc">Pozwala SiemaApp klikać na ekranie (autoclicker).</string>
+          </resources>
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/res/xml/accessibility.xml)
+          cat > app/src/main/res/xml/accessibility.xml <<'EOF_SIEMA'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/acc_desc"/>
+          EOF_SIEMA
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'EOF_SIEMA'
+          plugins {
+              id 'com.android.application' version '8.5.0' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+              id 'com.chaquo.python' version '15.0.1' apply false
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_SIEMA'
+          org.gradle.jvmargs=-Xmx2g
+          EOF_SIEMA
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'EOF_SIEMA'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SiemaApp"
+          include ':app'
+          EOF_SIEMA
+          mkdir -p app/src/main/res/mipmap-xxxhdpi
+          if [ -f icon.png ]; then cp icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png; else python3 -c "import zlib,struct;w=h=64;raw=b''.join(b'\\x00'+b'\\x8b\\x5c\\xf6'*w for _ in range(h));c=lambda t,d:struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d));open('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png','wb').write(b'\\x89PNG\\r\\n\\x1a\\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+c(b'IDAT',zlib.compress(raw))+c(b'IEND',b''))"; fi
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: SiemaApp, path: app/build/outputs/apk/debug/app-debug.apk }
