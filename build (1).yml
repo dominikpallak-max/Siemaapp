@@ -1,0 +1,1945 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+      - name: Generate project
+        run: |
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'EOF_SIEMA'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+                  maven { url "https://chaquo.com/maven" }
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url "https://chaquo.com/maven" }
+              }
+          }
+          rootProject.name = "SiemaApp"
+          include ':app'
+          EOF_SIEMA
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'EOF_SIEMA'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+              id 'com.chaquo.python' version '16.0.0' apply false
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_SIEMA'
+          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
+          kotlin.code.style=official
+          EOF_SIEMA
+          mkdir -p $(dirname app/build.gradle)
+          cat > app/build.gradle <<'EOF_SIEMA'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+              id 'com.chaquo.python'
+          }
+          android {
+              namespace 'pl.siema.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'pl.siema.app'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+                  python { version "3.11" }
+              }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_SIEMA'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
+                  <service android:name=".ClickService" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/res/values/strings.xml)
+          cat > app/src/main/res/values/strings.xml <<'EOF_SIEMA'
+          <resources>
+              <string name="app_name">SiemaApp</string>
+          </resources>
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/res/xml/accessibility.xml)
+          cat > app/src/main/res/xml/accessibility.xml <<'EOF_SIEMA'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"
+              android:description="@string/app_name"/>
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/python/siema.py)
+          cat > app/src/main/python/siema.py <<'EOF_SIEMA'
+          import time
+          import threading
+          import traceback
+          from java import jclass, dynamic_proxy
+
+          B = jclass("pl.siema.app.Bridge")
+          Runnable = jclass("java.lang.Runnable")
+          _run = False
+
+
+          class Stop(Exception):
+              pass
+
+
+          class _Cb(dynamic_proxy(Runnable)):
+              def __init__(self, f):
+                  super().__init__()
+                  self.f = f
+
+              def run(self):
+                  def go():
+                      try:
+                          self.f()
+                      except Stop:
+                          pass
+                      except Exception as e:
+                          B.error(str(e))
+                  threading.Thread(target=go, daemon=True).start()
+
+
+          def running():
+              return _run
+
+
+          def sleep(s):
+              end = time.time() + s
+              while time.time() < end:
+                  if not _run:
+                      raise Stop()
+                  time.sleep(min(0.05, max(0.0, end - time.time())))
+              if not _run:
+                  raise Stop()
+
+
+          def tap(x, y):
+              B.tap(float(x), float(y))
+
+
+          def tapf(fx, fy):
+              tap(fx * B.width(), fy * B.height())
+
+
+          def swipe(x1, y1, x2, y2, ms=300):
+              B.swipe(float(x1), float(y1), float(x2), float(y2), int(ms))
+
+
+          def pixel(x, y):
+              r = B.pixel(int(x), int(y))
+              return None if r is None else (r[0], r[1], r[2])
+
+
+          def size():
+              return (B.width(), B.height())
+
+
+          def button(text, f):
+              return B.button(str(text), _Cb(f))
+
+
+          def label(text):
+              return B.label(str(text))
+
+
+          def set_text(i, text):
+              B.setText(int(i), str(text))
+
+
+          def toast(text):
+              B.toast(str(text))
+
+
+          def foreground():
+              return B.foreground()
+
+
+          def stop():
+              global _run
+              _run = False
+
+
+          def run(code, pkg):
+              global _run
+              _run = True
+              ns = {"tap": tap, "tapf": tapf, "swipe": swipe, "pixel": pixel, "size": size,
+                    "button": button, "label": label, "set_text": set_text, "toast": toast,
+                    "sleep": sleep, "running": running, "foreground": foreground}
+              try:
+                  exec(code, ns)
+              except Stop:
+                  pass
+              except Exception:
+                  B.error(traceback.format_exc().strip().split("\n")[-1])
+              _run = False
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/python/gen.py)
+          cat > app/src/main/python/gen.py <<'EOF_SIEMA'
+          import os, math, json, zlib, struct, zipfile, io, time, traceback
+
+
+          def _png_bytes(w, h, rgba):
+              w = int(w); h = int(h)
+              raw = b"".join(b"\x00" + bytes(rgba[y * w * 4:(y + 1) * w * 4]) for y in range(h))
+
+              def ch(t, d):
+                  c = struct.pack(">I", len(d)) + t + d
+                  return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              return (b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+                      + ch(b"IDAT", zlib.compress(raw, 9)) + ch(b"IEND", b""))
+
+
+          def run(code, outdir):
+              os.makedirs(outdir, exist_ok=True)
+
+              def save(name, data):
+                  p = os.path.join(outdir, str(name).lstrip("/"))
+                  os.makedirs(os.path.dirname(p), exist_ok=True)
+                  with open(p, "wb") as f:
+                      f.write(data.encode("utf-8") if isinstance(data, str) else bytes(data))
+
+              def png(name, w, h, rgba):
+                  save(name, _png_bytes(w, h, rgba))
+
+              ns = {"OUT": outdir, "save": save, "png": png, "os": os, "math": math, "json": json,
+                    "zlib": zlib, "struct": struct, "zipfile": zipfile, "io": io, "time": time}
+              err = ""
+              try:
+                  exec(code, ns)
+              except Exception:
+                  err = traceback.format_exc().strip().split("\n")[-1]
+              files = []
+              for root, _, fs in os.walk(outdir):
+                  for f in fs:
+                      files.append(os.path.relpath(os.path.join(root, f), outdir))
+              return json.dumps({"err": err, "files": files})
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/ImageTools.kt)
+          cat > app/src/main/java/pl/siema/app/ImageTools.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.media.ExifInterface
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import java.io.ByteArrayOutputStream
+          import java.util.Locale
+          import java.util.zip.ZipEntry
+          import java.util.zip.ZipOutputStream
+          import kotlin.math.roundToInt
+
+          // Narzędzia bez AI: dokładna konwersja, żadnego zgadywania
+          object ImageTools {
+              fun load(c: Context, u: Uri): Bitmap {
+                  var b = Ai.decode(c, u, 2048) ?: throw RuntimeException("nie można otworzyć obrazu")
+                  try {
+                      val o = c.contentResolver.openInputStream(u)?.use {
+                          ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)
+                      } ?: 1
+                      val deg = when (o) { 6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f }
+                      if (deg != 0f) {
+                          val m = Matrix(); m.postRotate(deg)
+                          b = Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
+                      }
+                  } catch (_: Exception) {}
+                  return b
+              }
+
+              // uśrednianie kolorów w każdym polu (box filter)
+              private fun box(px: IntArray, sw: Int, sh: Int, ow: Int, oh: Int): IntArray {
+                  val out = IntArray(ow * oh)
+                  for (y in 0 until oh) {
+                      val y0 = y * sh / oh
+                      val y1 = maxOf(y0 + 1, (y + 1) * sh / oh)
+                      for (x in 0 until ow) {
+                          val x0 = x * sw / ow
+                          val x1 = maxOf(x0 + 1, (x + 1) * sw / ow)
+                          var a = 0L; var r = 0L; var g = 0L; var bl = 0L; var n = 0L
+                          for (yy in y0 until minOf(y1, sh)) for (xx in x0 until minOf(x1, sw)) {
+                              val p = px[yy * sw + xx]
+                              a += p ushr 24; r += (p shr 16) and 255; g += (p shr 8) and 255; bl += p and 255; n++
+                          }
+                          if (n == 0L) n = 1
+                          out[y * ow + x] = Color.argb((a / n).toInt(), (r / n).toInt(), (g / n).toInt(), (bl / n).toInt())
+                      }
+                  }
+                  return out
+              }
+
+              private fun scaled(src: Bitmap, ow: Int, oh: Int): Bitmap {
+                  val px = IntArray(src.width * src.height)
+                  src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+                  val b = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
+                  b.setPixels(box(px, src.width, src.height, ow, oh), 0, ow, 0, 0, ow, oh)
+                  return b
+              }
+
+              private fun squareTexture(src: Bitmap, n: Int): Bitmap {
+                  val s = minOf(src.width, src.height)
+                  val sq = Bitmap.createBitmap(src, (src.width - s) / 2, (src.height - s) / 2, s, s)
+                  return scaled(sq, n, n)
+              }
+
+              private fun png(b: Bitmap): ByteArray {
+                  val bo = ByteArrayOutputStream()
+                  b.compress(Bitmap.CompressFormat.PNG, 100, bo)
+                  return bo.toByteArray()
+              }
+
+              fun zipBytes(entries: List<Pair<String, ByteArray>>): ByteArray {
+                  val bo = ByteArrayOutputStream()
+                  ZipOutputStream(bo).use { z ->
+                      for ((n, d) in entries) { z.putNextEntry(ZipEntry(n)); z.write(d); z.closeEntry() }
+                  }
+                  return bo.toByteArray()
+              }
+
+              fun run(c: Context, kind: Int, u: Uri, name: String): String = when (kind) {
+                  0, 1, 2, 3 -> texture(c, u, intArrayOf(16, 32, 64, 128)[kind])
+                  4 -> pack(c, u, name)
+                  5 -> relief(c, u)
+                  6 -> frames(c, u)
+                  else -> "Nieznane narzędzie."
+              }
+
+              private fun texture(c: Context, u: Uri, n: Int): String {
+                  val t = squareTexture(load(c, u), n)
+                  val path = Ai.save(c, "tekstura_" + n + "x" + n + ".png", png(t))
+                  return "✅ Tekstura " + n + "×" + n + " zapisana: " + path +
+                      "\nKażdy piksel to średni kolor odpowiadającego mu fragmentu zdjęcia (wycięty środek, kwadrat)."
+              }
+
+              private fun pack(c: Context, u: Uri, name: String): String {
+                  val bmp = load(c, u)
+                  val tex = png(squareTexture(bmp, 64))
+                  val icon = png(squareTexture(bmp, 128))
+                  val mc = "{\n  \"pack\": {\n    \"pack_format\": 34,\n    \"description\": \"SiemaApp texture pack\"\n  }\n}\n"
+                  val z = zipBytes(listOf(
+                      Pair("pack.mcmeta", mc.toByteArray()),
+                      Pair("pack.png", icon),
+                      Pair("assets/minecraft/textures/block/" + name + ".png", tex)))
+                  val path = Ai.save(c, "texture-pack-" + name + ".zip", z)
+                  return "✅ Texture pack zapisany: " + path + "\nTekstura 64×64 podmienia blok „" + name + "”. W pack.mcmeta jest pack_format 34 (Minecraft 1.21.1); " +
+                      "dla innej wersji zmień tę liczbę. Nazwa musi pasować do bloku z gry (np. stone, dirt)."
+              }
+
+              private fun relief(c: Context, u: Uri): String {
+                  val bmp = load(c, u)
+                  val gw = 96
+                  val gh = (gw * bmp.height.toDouble() / bmp.width).roundToInt().coerceIn(2, 192)
+                  val px = IntArray(bmp.width * bmp.height)
+                  bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                  val g = box(px, bmp.width, bmp.height, gw, gh)
+                  val aspect = bmp.width.toDouble() / bmp.height
+                  val sb = StringBuilder("mtllib model.mtl\nusemtl foto\n")
+                  for (j in 0 until gh) for (i in 0 until gw) {
+                      val p = g[j * gw + i]
+                      val lum = (0.299 * Color.red(p) + 0.587 * Color.green(p) + 0.114 * Color.blue(p)) / 255.0
+                      sb.append(String.format(Locale.US, "v %.4f %.4f %.4f\n", (i / (gw - 1.0) - 0.5) * aspect, lum * 0.12, j / (gh - 1.0) - 0.5))
+                  }
+                  for (j in 0 until gh) for (i in 0 until gw)
+                      sb.append(String.format(Locale.US, "vt %.4f %.4f\n", i / (gw - 1.0), 1.0 - j / (gh - 1.0)))
+                  for (j in 0 until gh - 1) for (i in 0 until gw - 1) {
+                      val a = j * gw + i + 1; val b = a + 1; val cc = a + gw; val d = cc + 1
+                      sb.append("f $a/$a $cc/$cc $b/$b\nf $b/$b $cc/$cc $d/$d\n")
+                  }
+                  val tw = if (bmp.width >= bmp.height) minOf(1024, bmp.width) else minOf(1024, bmp.width)
+                  val th = maxOf(1, (tw * bmp.height.toDouble() / bmp.width).roundToInt())
+                  val tex = png(scaled(bmp, tw, th))
+                  val mtl = "newmtl foto\nKd 1 1 1\nmap_Kd relief_tekstura.png\n"
+                  val z = zipBytes(listOf(Pair("model.obj", sb.toString().toByteArray()), Pair("model.mtl", mtl.toByteArray()),
+                      Pair("relief_tekstura.png", tex)))
+                  val path = Ai.save(c, "model3d-relief.zip", z)
+                  return "✅ Model 3D zapisany: " + path + "\nTo reliefowa płytka: powierzchnia unosi się według jasności zdjęcia, a zdjęcie jest nałożone jako tekstura. " +
+                      "To nie jest pełny model obiektu z każdej strony, bo z jednego zdjęcia nie da się tego odtworzyć wiernie."
+              }
+
+              private fun frames(c: Context, u: Uri): String {
+                  val r = MediaMetadataRetriever()
+                  r.setDataSource(c, u)
+                  val durUs = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION) ?: "0").toLong() * 1000
+                  val n = 8
+                  val entries = ArrayList<Pair<String, ByteArray>>()
+                  for (k in 0 until n) {
+                      val f = r.getFrameAtTime(durUs * k / n, MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
+                      entries.add(Pair(String.format(Locale.US, "klatka_%02d.png", k + 1), png(f)))
+                  }
+                  r.release()
+                  if (entries.isEmpty()) return "Nie udało się wyciągnąć klatek z filmu."
+                  val path = Ai.save(c, "klatki-filmu.zip", zipBytes(entries))
+                  return "✅ " + entries.size + " klatek w pełnej rozdzielczości zapisane: " + path
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Ui.kt)
+          cat > app/src/main/java/pl/siema/app/Ui.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.view.View
+          import android.widget.TextView
+
+          fun Context.px(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+          fun txt(c: Context, t: String, sp: Float, col: Int, bold: Boolean = false): TextView = TextView(c).apply {
+              text = t; textSize = sp; setTextColor(col); if (bold) typeface = Typeface.DEFAULT_BOLD
+          }
+
+          object Theme {
+              val BG = Color.parseColor("#0B1424")
+              val CARD = Color.parseColor("#16253F")
+              val CARD2 = Color.parseColor("#1F3355")
+              val ICE = Color.parseColor("#7DD3FC")
+              val TEXT = Color.parseColor("#EAF4FF")
+              val DIM = Color.parseColor("#8FA8C8")
+              fun box(c: Context, col: Int, r: Int): GradientDrawable = GradientDrawable().apply {
+                  setColor(col); cornerRadius = c.px(r).toFloat()
+              }
+          }
+
+          class SnowView(ctx: Context) : View(ctx) {
+              private class Flake(var x: Float, var y: Float, val r: Float, val v: Float, val d: Float)
+              private val flakes = ArrayList<Flake>()
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+              private val rnd = java.util.Random()
+              private var last = 0L
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  flakes.clear()
+                  repeat(60) {
+                      flakes.add(Flake(rnd.nextFloat() * w, rnd.nextFloat() * h, 1.5f + rnd.nextFloat() * 3.5f,
+                          30f + rnd.nextFloat() * 60f, rnd.nextFloat() * 6.28f))
+                  }
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val now = System.nanoTime()
+                  val dt = if (last == 0L) 0.016f else ((now - last) / 1e9f).coerceAtMost(0.05f)
+                  last = now
+                  val den = resources.displayMetrics.density
+                  for (f in flakes) {
+                      f.y += f.v * dt * den
+                      f.x += Math.sin((f.y / 60f + f.d).toDouble()).toFloat() * 12f * dt * den
+                      if (f.y > height) { f.y = -f.r * den; f.x = rnd.nextFloat() * width }
+                      paint.alpha = (120 + f.r * 30).toInt().coerceAtMost(255)
+                      c.drawCircle(f.x, f.y, f.r * den, paint)
+                  }
+                  postInvalidateOnAnimation()
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Music.kt)
+          cat > app/src/main/java/pl/siema/app/Music.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.content.Context
+          import android.media.MediaMetadataRetriever
+          import android.media.MediaPlayer
+          import android.net.Uri
+          import android.provider.OpenableColumns
+
+          object Music {
+              const val DEFAULT_LYRICS = "Śnieg opada cicho, w nocy gwiazdy lśnią,\n" +
+                  "zimowa kołysanka płynie razem z nią.\n\n" +
+                  "Płatki tańczą w świetle, świat zasypia w bieli,\n" +
+                  "ciepła herbata, dom i ci, których kochamy.\n\n" +
+                  "Lodowe dzwoneczki grają w kółko, w kółko,\n" +
+                  "a zima szepcze: zostań jeszcze chwilkę.\n\n" +
+                  "(utwór instrumentalny, napisany na potrzeby SiemaApp)"
+
+              var mp: MediaPlayer? = null
+              var title = "Zimowa kołysanka"
+              var artist = "SiemaApp"
+              var lyrics = DEFAULT_LYRICS
+              var loop = true
+
+              fun start(c: Context) {
+                  if (mp == null) loadDefault(c)
+                  play()
+              }
+
+              fun loadDefault(c: Context) {
+                  var t: String? = null
+                  var a: String? = null
+                  try {
+                      val r = MediaMetadataRetriever()
+                      val fd = c.resources.openRawResourceFd(R.raw.zima)
+                      r.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length)
+                      fd.close()
+                      t = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                      a = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                      r.release()
+                  } catch (_: Exception) {}
+                  val m = MediaPlayer.create(c, R.raw.zima)
+                  if (t.isNullOrBlank()) swap(m, "Zimowa kołysanka", "SiemaApp", DEFAULT_LYRICS)
+                  else swap(m, t!!, if (a.isNullOrBlank()) "" else a!!, "Tekst niedostępny.")
+              }
+
+              fun loadUri(c: Context, u: Uri): Boolean {
+                  val m = (try { MediaPlayer.create(c, u) } catch (e: Exception) { null }) ?: return false
+                  var t: String? = null
+                  var a: String? = null
+                  try {
+                      val r = MediaMetadataRetriever()
+                      r.setDataSource(c, u)
+                      t = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                      a = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                      r.release()
+                  } catch (_: Exception) {}
+                  if (t.isNullOrBlank()) {
+                      try {
+                          c.contentResolver.query(u, null, null, null, null)?.use { q ->
+                              if (q.moveToFirst()) {
+                                  val i = q.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                  if (i >= 0) t = q.getString(i).substringBeforeLast('.')
+                              }
+                          }
+                      } catch (_: Exception) {}
+                  }
+                  swap(m, if (t.isNullOrBlank()) "Mój utwór" else t!!, if (a.isNullOrBlank()) "Nieznany wykonawca" else a!!,
+                      "Brak tekstu do tego utworu.")
+                  play()
+                  return true
+              }
+
+              private fun swap(m: MediaPlayer?, t: String, a: String, l: String) {
+                  try { mp?.release() } catch (_: Exception) {}
+                  mp = m
+                  m?.isLooping = loop
+                  title = t; artist = a; lyrics = l
+              }
+
+              fun playing(): Boolean = try { mp?.isPlaying == true } catch (_: Exception) { false }
+              fun play() { try { mp?.start() } catch (_: Exception) {} }
+              fun pause() { try { mp?.pause() } catch (_: Exception) {} }
+              fun toggle() { if (playing()) pause() else play() }
+
+              fun skip(ms: Int) {
+                  val m = mp ?: return
+                  try {
+                      val d = m.duration
+                      if (d <= 0) return
+                      var t = m.currentPosition + ms
+                      if (t >= d) t = if (loop) t % d else d - 300
+                      if (t < 0) t = 0
+                      m.seekTo(t)
+                  } catch (_: Exception) {}
+              }
+
+              fun toggleLoop(): Boolean {
+                  loop = !loop
+                  try { mp?.isLooping = loop } catch (_: Exception) {}
+                  return loop
+              }
+
+              fun progress(): Int = try {
+                  val m = mp
+                  if (m == null || m.duration <= 0) 0 else (m.currentPosition.toLong() * 1000 / m.duration).toInt()
+              } catch (_: Exception) { 0 }
+
+              fun release() {
+                  try { mp?.release() } catch (_: Exception) {}
+                  mp = null
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Ai.kt)
+          cat > app/src/main/java/pl/siema/app/Ai.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.zip.ZipEntry
+          import java.util.zip.ZipOutputStream
+
+          class Msg(val role: String, val text: String, val images: List<String> = emptyList(), val shown: String = text, val think: String = "")
+          class Attachment(val name: String, val text: String?, val images: List<String>, val note: String)
+          class GenFile(val name: String, val code: String)
+
+          object Ai {
+              const val DEF_URL = "https://text.pollinations.ai/openai"
+              const val DEF_MODEL = "openai"
+
+              private const val SYSTEM = "Jesteś SiemaAI, darmowy asystent w aplikacji SiemaApp. Odpowiadasz po polsku, chyba że użytkownik pisze w innym języku. " +
+                  "ZAWSZE zaczynaj od krótkiego myślenia w znacznikach <think>...</think>: 3-6 punktów, co jest do zrobienia i w jakich etapach. " +
+                  "Po tym odpowiedź zaczynaj od listy etapów, np. 'ETAP 1/3 ✅ analiza zdjęcia', 'ETAP 2/3 ⏳ model', i na bieżąco pisz, na którym etapie jesteś. " +
+                  "Pomagasz w: gry i skrypty Roblox (Lua/Luau), pluginy Roblox Studio, mody Minecraft (Fabric/Forge), modele Minecraft (JSON), texture packi, modele 3D jako tekst (.obj + .mtl), aplikacje Android, skrypty Python, pliki txt/json/xml. " +
+                  "Gdy użytkownik chce plik, napisz dokładnie linię 'FILE: nazwa.rozszerzenie', a w następnej linii blok kodu w potrójnych apostrofach z całą zawartością pliku. Dla wielu plików użyj wielu takich par (ścieżka w nazwie, np. assets/minecraft/models/block/x.json). Aplikacja zapisze je w Pobranych i spakuje do zip. " +
+                  "Pliki binarne (PNG, jar, apk) możesz stworzyć tylko skryptem Python: dodaj FILE: generuj.py; aplikacja ma przycisk Uruchom, który wykona go na telefonie. W skrypcie są: OUT, save(nazwa, dane_tekst_lub_bajty), png(nazwa, szerokosc, wysokosc, rgba_bajty), oraz moduły os, math, json, zlib, struct, zipfile. Nie ma Pillow ani numpy. " +
+                  "Uczciwie: zdjęcie lub film widzisz tylko jako pomniejszone klatki, więc odwzorowanie 1 do 1 jest niemożliwe, możesz dać tylko przybliżenie. Gdy użytkownik chce wierną kopię piksel w piksel (tekstura, relief 3D, klatki z filmu), odeślij go do przycisku 🛠 w czacie, który robi to bez zgadywania. Nie potrafisz robić jar/apk ani słyszeć dźwięku z filmów; podaj wtedy kod źródłowy i instrukcję budowania. " +
+                  "Pisz zwięźle, bo użytkownik czyta na telefonie."
+
+              fun prefs(c: Context) = c.getSharedPreferences("ai", Context.MODE_PRIVATE)
+
+              fun ask(c: Context, history: List<Msg>, onDelta: (Int, String) -> Unit = { _, _ -> }): String {
+                  val p = prefs(c)
+                  val url = (p.getString("url", DEF_URL) ?: DEF_URL).ifBlank { DEF_URL }
+                  val model = (p.getString("model", DEF_MODEL) ?: DEF_MODEL).ifBlank { DEF_MODEL }
+                  val key = p.getString("key", "") ?: ""
+                  val msgs = JSONArray()
+                  msgs.put(JSONObject().put("role", "system").put("content", SYSTEM))
+                  history.forEachIndexed { i, m ->
+                      val o = JSONObject().put("role", m.role)
+                      if (m.images.isNotEmpty() && i == history.lastIndex) {
+                          val arr = JSONArray().put(JSONObject().put("type", "text").put("text", m.text))
+                          for (img in m.images) {
+                              arr.put(JSONObject().put("type", "image_url")
+                                  .put("image_url", JSONObject().put("url", "data:image/jpeg;base64," + img)))
+                          }
+                          o.put("content", arr)
+                      } else o.put("content", m.text)
+                      msgs.put(o)
+                  }
+                  val body = JSONObject().put("model", model).put("messages", msgs).put("stream", true).toString()
+                  val con = URL(url).openConnection() as HttpURLConnection
+                  con.requestMethod = "POST"
+                  con.connectTimeout = 30000
+                  con.readTimeout = 180000
+                  con.doOutput = true
+                  con.setRequestProperty("Content-Type", "application/json")
+                  if (key.isNotBlank()) con.setRequestProperty("Authorization", "Bearer " + key)
+                  con.outputStream.use { it.write(body.toByteArray()) }
+                  val code = con.responseCode
+                  if (code !in 200..299) {
+                      val err = con.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                      throw RuntimeException("HTTP " + code + ": " + err.take(300))
+                  }
+                  val sb = StringBuilder()
+                  val br = con.inputStream.bufferedReader()
+                  if ((con.contentType ?: "").contains("event-stream")) {
+                      var line = br.readLine()
+                      while (line != null) {
+                          if (line.startsWith("data:")) {
+                              val d = line.substring(5).trim()
+                              if (d == "[DONE]") break
+                              try {
+                                  val ch = JSONObject(d).optJSONArray("choices")
+                                  val delta = if (ch != null && ch.length() > 0) ch.getJSONObject(0).optJSONObject("delta") else null
+                                  if (delta != null) {
+                                      var rc = delta.optString("reasoning_content", "")
+                                      if (rc.isEmpty() || rc == "null") rc = delta.optString("reasoning", "")
+                                      if (rc.isNotEmpty() && rc != "null") onDelta(1, rc)
+                                      val cc = delta.optString("content", "")
+                                      if (cc.isNotEmpty() && cc != "null") { sb.append(cc); onDelta(0, cc) }
+                                  }
+                              } catch (_: Exception) {}
+                          }
+                          line = br.readLine()
+                      }
+                  } else {
+                      val raw = br.use { it.readText() }
+                      val full = try {
+                          JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                      } catch (e: Exception) { raw }
+                      sb.append(full)
+                      onDelta(0, full)
+                  }
+                  if (sb.isEmpty()) throw RuntimeException("serwer zwrócił pustą odpowiedź")
+                  return sb.toString()
+              }
+
+              fun splitThink(t: String): Pair<String, String> {
+                  val re = Regex("<think>([\\s\\S]*?)(</think>|\\z)")
+                  val th = re.findAll(t).joinToString("\n") { it.groupValues[1].trim() }
+                  return Pair(th, re.replace(t, "").trim())
+              }
+
+              // ---------- załączniki ----------
+              private val TEXT_EXT = setOf("txt", "md", "json", "xml", "csv", "kt", "java", "py", "lua", "luau", "js", "ts", "html",
+                  "css", "gradle", "properties", "yml", "yaml", "toml", "cfg", "ini", "log", "sh", "c", "cpp", "h", "cs", "sql", "mcmeta")
+
+              fun readAttachment(c: Context, u: Uri): Attachment {
+                  var name = "plik"
+                  var size = 0L
+                  try {
+                      c.contentResolver.query(u, null, null, null, null)?.use { q ->
+                          if (q.moveToFirst()) {
+                              val ni = q.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                              if (ni >= 0) name = q.getString(ni)
+                              val si = q.getColumnIndex(OpenableColumns.SIZE)
+                              if (si >= 0) size = q.getLong(si)
+                          }
+                      }
+                  } catch (_: Exception) {}
+                  val mime = c.contentResolver.getType(u) ?: ""
+                  val ext = name.substringAfterLast('.', "").lowercase()
+                  return try {
+                      when {
+                          mime.startsWith("image/") -> {
+                              val bmp = decode(c, u) ?: throw RuntimeException("nie można otworzyć obrazu")
+                              Attachment(name, null, listOf(b64(bmp)), "zdjęcie")
+                          }
+                          mime.startsWith("video/") -> {
+                              val r = MediaMetadataRetriever()
+                              r.setDataSource(c, u)
+                              val dur = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION) ?: "0").toLong() * 1000
+                              val imgs = ArrayList<String>()
+                              for (f in listOf(0.1, 0.5, 0.9)) {
+                                  r.getFrameAtTime((dur * f).toLong(), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { imgs.add(b64(it)) }
+                              }
+                              r.release()
+                              Attachment(name, null, imgs, "wideo, wysyłam " + imgs.size + " klatki podglądu (dźwięku AI nie słyszy)")
+                          }
+                          (mime.startsWith("text/") || ext in TEXT_EXT) && size < 5_000_000 -> {
+                              val bytes = c.contentResolver.openInputStream(u)!!.use { it.readBytes() }
+                              val s = String(bytes, 0, minOf(bytes.size, 60000))
+                              Attachment(name, s, emptyList(), "tekst")
+                          }
+                          else -> Attachment(name, null, emptyList(),
+                              "plik ." + ext + ", " + (size / 1024) + " KB; treść binarna nie jest odczytywana, AI zna tylko nazwę i rozmiar")
+                      }
+                  } catch (e: Exception) {
+                      Attachment(name, null, emptyList(), "nie udało się odczytać (" + e.message + ")")
+                  }
+              }
+
+              fun decode(c: Context, u: Uri, maxSide: Int = 2048): Bitmap? {
+                  val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                  c.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o) }
+                  var s = 1
+                  while (maxOf(o.outWidth, o.outHeight) / s > maxSide) s *= 2
+                  val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+                  return c.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o2) }
+              }
+
+              private fun b64(b: Bitmap): String {
+                  val m = maxOf(b.width, b.height)
+                  val sc = if (m > 1024) 1024f / m else 1f
+                  val r = if (sc < 1f) Bitmap.createScaledBitmap(b, (b.width * sc).toInt().coerceAtLeast(1),
+                      (b.height * sc).toInt().coerceAtLeast(1), true) else b
+                  val bo = ByteArrayOutputStream()
+                  r.compress(Bitmap.CompressFormat.JPEG, 80, bo)
+                  return Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
+              }
+
+              // ---------- pliki wygenerowane przez AI ----------
+              private val FILE_RE = Regex("FILE:\\s*([^\\n`]+?)\\s*\\n```[^\\n]*\\n([\\s\\S]*?)```")
+
+              fun files(t: String): List<GenFile> = FILE_RE.findAll(t).map { GenFile(clean(it.groupValues[1]), it.groupValues[2]) }.toList()
+
+              private fun clean(n: String): String =
+                  n.trim().trim('*', '`', '"', ' ').replace(Regex("[^A-Za-z0-9._/\\-]"), "_").replace("..", "_").trimStart('/')
+
+              private fun mimeOf(n: String): String = when (n.substringAfterLast('.', "").lowercase()) {
+                  "txt" -> "text/plain"
+                  "zip" -> "application/zip"
+                  "json" -> "application/json"
+                  else -> "application/octet-stream"
+              }
+
+              fun save(c: Context, name: String, data: ByteArray): String {
+                  val fn = name.substringAfterLast('/')
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      val v = ContentValues().apply {
+                          put(MediaStore.MediaColumns.DISPLAY_NAME, fn)
+                          put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(fn))
+                          put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/SiemaApp")
+                      }
+                      val u = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                          ?: throw RuntimeException("brak dostępu do folderu Pobrane")
+                      c.contentResolver.openOutputStream(u)!!.use { it.write(data) }
+                      return "Pobrane/SiemaApp/" + fn
+                  }
+                  val d = File(c.getExternalFilesDir(null), "SiemaApp")
+                  d.mkdirs()
+                  File(d, fn).writeBytes(data)
+                  return d.path + "/" + fn
+              }
+
+              fun zip(fs: List<GenFile>): ByteArray {
+                  val bo = ByteArrayOutputStream()
+                  ZipOutputStream(bo).use { z ->
+                      val seen = HashSet<String>()
+                      for (f in fs) {
+                          if (!seen.add(f.name)) continue
+                          z.putNextEntry(ZipEntry(f.name))
+                          z.write(f.code.toByteArray())
+                          z.closeEntry()
+                      }
+                  }
+                  return bo.toByteArray()
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/ChatScreen.kt)
+          cat > app/src/main/java/pl/siema/app/ChatScreen.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.*
+          import com.chaquo.python.Python
+          import com.chaquo.python.android.AndroidPlatform
+          import org.json.JSONObject
+          import java.io.File
+
+          class ChatScreen(private val a: MainActivity) {
+              private val history = ArrayList<Msg>()
+              private val pending = ArrayList<Attachment>()
+              private var list: LinearLayout? = null
+              private var scroll: ScrollView? = null
+              private var input: EditText? = null
+              private var chips: TextView? = null
+              private var typing: View? = null
+              private var stageTv: TextView? = null
+              private var thinkTv: TextView? = null
+              private var ansTv: TextView? = null
+              private var busy = false
+              private val ui = Handler(Looper.getMainLooper())
+              private val lock = Any()
+              private val acc = StringBuilder()
+              private val rac = StringBuilder()
+              private var updPending = false
+
+              private fun d(v: Int) = a.px(v)
+
+              fun view(): View {
+                  val root = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(d(14), d(40), d(14), d(8)) }
+                  val head = LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL }
+                  head.addView(txt(a, "❄ AI Czat", 22f, Color.WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
+                  head.addView(txt(a, "🛠", 22f, Color.WHITE).apply { setPadding(d(12), d(4), d(12), d(4)); setOnClickListener { toolMenu() } })
+                  head.addView(txt(a, "⚙", 22f, Color.WHITE).apply { setPadding(d(12), d(4), d(12), d(4)); setOnClickListener { settings() } })
+                  head.addView(txt(a, "🗑", 22f, Color.WHITE).apply {
+                      setPadding(d(12), d(4), d(4), d(4))
+                      setOnClickListener { history.clear(); pending.clear(); a.showChat() }
+                  })
+                  root.addView(head)
+
+                  val sc = ScrollView(a)
+                  val l = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(0, d(10), 0, d(10)) }
+                  sc.addView(l)
+                  list = l; scroll = sc
+                  root.addView(sc, LinearLayout.LayoutParams(-1, 0, 1f))
+                  if (history.isEmpty()) {
+                      bubble(Msg("assistant", "Cześć! Jestem SiemaAI ❄ Pokazuję na żywo, na jakim etapie jestem i co myślę. Napisz, co robimy: skrypt do Robloxa, mod do Minecrafta, model 3D, texture pack. Przez 📎 wyślesz zdjęcia, filmy i pliki. Przycisk 🛠 robi wierne kopie zdjęć i filmów (tekstura, relief 3D, klatki) bez zgadywania."))
+                  } else history.forEach { bubble(it) }
+
+                  chips = txt(a, "", 12f, Theme.ICE).apply { setPadding(d(4), d(2), d(4), d(2)) }
+                  root.addView(chips)
+                  refreshChips()
+
+                  val row = LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL }
+                  row.addView(txt(a, "📎", 24f, Color.WHITE).apply { setPadding(d(6), d(8), d(10), d(8)); setOnClickListener { a.pickFiles() } })
+                  val et = EditText(a).apply {
+                      hint = "Napisz wiadomość…"; setHintTextColor(Theme.DIM); setTextColor(Color.WHITE)
+                      background = Theme.box(a, Theme.CARD, 18); setPadding(d(14), d(10), d(14), d(10)); maxLines = 5
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                  }
+                  input = et
+                  row.addView(et, LinearLayout.LayoutParams(0, -2, 1f))
+                  row.addView(txt(a, "➤", 22f, Theme.ICE, true).apply { setPadding(d(12), d(8), d(6), d(8)); setOnClickListener { send() } })
+                  root.addView(row)
+                  return root
+              }
+
+              fun onPicked(uris: List<Uri>) {
+                  Toast.makeText(a, "Wczytuję pliki…", Toast.LENGTH_SHORT).show()
+                  Thread {
+                      val got = uris.map { Ai.readAttachment(a, it) }
+                      ui.post { pending.addAll(got); refreshChips() }
+                  }.start()
+              }
+
+              private fun refreshChips() {
+                  val c = chips ?: return
+                  if (pending.isEmpty()) { c.visibility = View.GONE; return }
+                  c.visibility = View.VISIBLE
+                  c.text = "Do wysłania: " + pending.joinToString(", ") { it.name }
+                  c.setOnClickListener { pending.clear(); refreshChips() }
+              }
+
+              private fun scrollDown() { scroll?.post { scroll?.fullScroll(View.FOCUS_DOWN) } }
+
+              private fun note(t: String) { bubble(Msg("assistant", t)) }
+
+              private fun bubble(m: Msg) {
+                  val user = m.role == "user"
+                  val box = LinearLayout(a).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = Theme.box(a, if (user) Color.parseColor("#1D4ED8") else Theme.CARD, 16)
+                      setPadding(d(12), d(10), d(12), d(10))
+                  }
+                  if (user) box.addView(txt(a, m.shown, 15f, Color.WHITE).apply { setTextIsSelectable(true) })
+                  else {
+                      if (m.think.isNotBlank()) {
+                          val tt = txt(a, m.think, 12f, Theme.DIM).apply { visibility = View.GONE; setTextIsSelectable(true); setPadding(0, d(4), 0, d(8)) }
+                          val hd = txt(a, "💭 Myślenie (dotknij, by zobaczyć)", 12f, Theme.ICE).apply {
+                              setOnClickListener { tt.visibility = if (tt.visibility == View.GONE) View.VISIBLE else View.GONE }
+                          }
+                          box.addView(hd); box.addView(tt)
+                      }
+                      render(m.text, box)
+                  }
+                  val lp = LinearLayout.LayoutParams(-2, -2).apply {
+                      gravity = if (user) Gravity.END else Gravity.START
+                      bottomMargin = d(8)
+                      if (user) leftMargin = d(48) else rightMargin = d(24)
+                  }
+                  list?.addView(box, lp)
+                  if (!user) addFileButtons(m.text)
+                  scrollDown()
+              }
+
+              private fun render(text: String, box: LinearLayout) {
+                  text.split("```").forEachIndexed { i, p ->
+                      if (i % 2 == 0) {
+                          val s = p.trim('\n')
+                          if (s.isNotBlank()) box.addView(txt(a, s, 15f, Theme.TEXT).apply { setTextIsSelectable(true) })
+                      } else {
+                          val code = p.substringAfter('\n', p).trimEnd()
+                          val ct = txt(a, code, 12f, Color.rgb(200, 255, 220)).apply {
+                              typeface = Typeface.MONOSPACE; setTextIsSelectable(true)
+                              background = Theme.box(a, Theme.BG, 10); setPadding(d(10), d(8), d(10), d(8))
+                          }
+                          val hs = HorizontalScrollView(a).apply { addView(ct) }
+                          box.addView(hs, LinearLayout.LayoutParams(-1, -2).apply { topMargin = d(6); bottomMargin = d(6) })
+                      }
+                  }
+              }
+
+              private fun chipBtn(t: String, f: () -> Unit): TextView = txt(a, t, 13f, Color.WHITE, true).apply {
+                  background = Theme.box(a, Theme.CARD2, 12); setPadding(d(12), d(8), d(12), d(8))
+                  setOnClickListener { f() }
+                  layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(6); bottomMargin = d(6) }
+              }
+
+              private fun addFileButtons(text: String) {
+                  val fs = Ai.files(text)
+                  if (fs.isEmpty()) return
+                  val col = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+                  for (f in fs) {
+                      val row = LinearLayout(a)
+                      row.addView(chipBtn("💾 " + f.name.substringAfterLast('/')) {
+                          try { Toast.makeText(a, "Zapisano: " + Ai.save(a, f.name, f.code.toByteArray()), Toast.LENGTH_LONG).show() }
+                          catch (e: Exception) { Toast.makeText(a, "Błąd zapisu: " + e.message, Toast.LENGTH_LONG).show() }
+                      })
+                      if (f.name.endsWith(".py")) row.addView(chipBtn("▶ Uruchom") { runPy(f.code) })
+                      row.addView(chipBtn("↗") {
+                          val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, f.code)
+                          a.startActivity(Intent.createChooser(i, "Udostępnij " + f.name))
+                      })
+                      col.addView(row)
+                  }
+                  if (fs.size > 1) {
+                      col.addView(chipBtn("📦 Zapisz wszystko jako ZIP") {
+                          try { Toast.makeText(a, "Zapisano: " + Ai.save(a, "siemaapp-projekt.zip", Ai.zip(fs)), Toast.LENGTH_LONG).show() }
+                          catch (e: Exception) { Toast.makeText(a, "Błąd zapisu: " + e.message, Toast.LENGTH_LONG).show() }
+                      })
+                  }
+                  list?.addView(col, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = d(8) })
+              }
+
+              // ---------- skrypty Python od AI ----------
+              private fun runPy(code: String) {
+                  note("⏳ Uruchamiam skrypt na telefonie…")
+                  Thread {
+                      val msg = try {
+                          if (!Python.isStarted()) Python.start(AndroidPlatform(a))
+                          val dir = File(a.cacheDir, "gen_" + System.currentTimeMillis())
+                          val res = JSONObject(Python.getInstance().getModule("gen").callAttr("run", code, dir.path).toString())
+                          val err = res.optString("err")
+                          val arr = res.getJSONArray("files")
+                          val files = (0 until arr.length()).map { arr.getString(it) }
+                          val extra = if (err.isNotEmpty()) "\nBłąd w skrypcie: " + err else ""
+                          if (files.isEmpty()) "Skrypt nic nie zapisał (użyj save() lub png())." + extra
+                          else {
+                              val saved = if (files.size == 1) Ai.save(a, files[0], File(dir, files[0]).readBytes())
+                              else Ai.save(a, "wynik-skryptu.zip", ImageTools.zipBytes(files.map { Pair(it, File(dir, it).readBytes()) }))
+                              "✅ Zapisano: " + saved + extra
+                          }
+                      } catch (e: Exception) { "Błąd: " + e.message }
+                      ui.post { note(msg) }
+                  }.start()
+              }
+
+              // ---------- narzędzia bez AI ----------
+              private fun toolMenu() {
+                  val items = arrayOf("🧱 Zdjęcie → tekstura 16×16", "🧱 Zdjęcie → tekstura 32×32", "🧱 Zdjęcie → tekstura 64×64",
+                      "🧱 Zdjęcie → tekstura 128×128", "📦 Zdjęcie → texture pack (ZIP)", "🗿 Zdjęcie → model 3D (relief)", "🎞 Film → klatki (ZIP)")
+                  AlertDialog.Builder(a).setTitle("Wierna kopia, bez zgadywania")
+                      .setItems(items) { _, which -> a.pickTool(which) }
+                      .setNegativeButton("Anuluj", null).show()
+              }
+
+              fun runTool(kind: Int, uri: Uri) {
+                  if (kind == 4) {
+                      val et = EditText(a).apply { hint = "np. stone, dirt, diamond_block"; setSingleLine() }
+                      AlertDialog.Builder(a).setTitle("Nazwa bloku w Minecraft").setView(et)
+                          .setPositiveButton("OK") { _, _ ->
+                              val nm = et.text.toString().trim().lowercase().replace(Regex("[^a-z0-9_]"), "_")
+                              doTool(kind, uri, if (nm.isBlank()) "moj_blok" else nm)
+                          }.setNegativeButton("Anuluj", null).show()
+                  } else doTool(kind, uri, "")
+              }
+
+              private fun doTool(kind: Int, uri: Uri, name: String) {
+                  note("⏳ Przetwarzam plik…")
+                  Thread {
+                      val msg = try { ImageTools.run(a, kind, uri, name) } catch (e: Exception) { "Błąd: " + e.message }
+                      ui.post { note(msg) }
+                  }.start()
+              }
+
+              // ---------- wysyłanie i podgląd na żywo ----------
+              private fun refreshLive() {
+                  val r: String; val c: String
+                  synchronized(lock) { r = rac.toString(); c = acc.toString() }
+                  val (t0, ans) = Ai.splitThink(c)
+                  val think = (r + "\n" + t0).trim()
+                  stageTv?.text = if (ans.isNotBlank()) "✍️ Piszę odpowiedź…" else if (think.isNotBlank()) "🧠 Myślę…" else "📤 Czekam na AI…"
+                  thinkTv?.apply {
+                      if (think.isNotBlank()) { visibility = View.VISIBLE; text = "💭 " + think.takeLast(600) } else visibility = View.GONE
+                  }
+                  ansTv?.text = ans
+                  scrollDown()
+              }
+
+              private fun send() {
+                  val t = input?.text?.toString()?.trim() ?: ""
+                  if (busy || (t.isEmpty() && pending.isEmpty())) return
+                  val sb = StringBuilder(t)
+                  val imgs = ArrayList<String>()
+                  val names = ArrayList<String>()
+                  for (p in pending) {
+                      names.add("📎 " + p.name)
+                      if (p.text != null) sb.append("\n\n[Plik ").append(p.name).append("]\n```\n").append(p.text).append("\n```")
+                      else sb.append("\n\n[Załącznik ").append(p.name).append(": ").append(p.note).append("]")
+                      imgs.addAll(p.images)
+                  }
+                  val shown = (t + "\n" + names.joinToString("\n")).trim()
+                  val m = Msg("user", sb.toString(), imgs, shown)
+                  history.add(m)
+                  bubble(m)
+                  input?.setText("")
+                  pending.clear()
+                  refreshChips()
+                  busy = true
+
+                  val live = LinearLayout(a).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = Theme.box(a, Theme.CARD, 16); setPadding(d(12), d(10), d(12), d(10))
+                  }
+                  val st = txt(a, "📤 Wysyłam do AI…", 12f, Theme.ICE, true)
+                  val th = txt(a, "", 12f, Theme.DIM).apply {
+                      typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC); visibility = View.GONE; setPadding(0, d(4), 0, d(6))
+                  }
+                  val an = txt(a, "", 15f, Theme.TEXT)
+                  live.addView(st); live.addView(th); live.addView(an)
+                  list?.addView(live, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = d(8); rightMargin = d(24) })
+                  typing = live; stageTv = st; thinkTv = th; ansTv = an
+                  synchronized(lock) { acc.setLength(0); rac.setLength(0) }
+                  scrollDown()
+                  val snap = ArrayList(history)
+                  Thread {
+                      var out: String
+                      var err = false
+                      try {
+                          out = Ai.ask(a, snap) { kind, s ->
+                              synchronized(lock) { if (kind == 1) rac.append(s) else acc.append(s) }
+                              ui.post {
+                                  if (!updPending) {
+                                      updPending = true
+                                      ui.postDelayed({ updPending = false; refreshLive() }, 150)
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
+                          out = "Błąd: " + e.message + "\n\nSprawdź internet albo zmień serwer w ustawieniach (⚙)."
+                          err = true
+                      }
+                      ui.post {
+                          busy = false
+                          typing?.let { list?.removeView(it) }
+                          val rs: String
+                          synchronized(lock) { rs = rac.toString() }
+                          val (t0, ans) = Ai.splitThink(out)
+                          val r = Msg("assistant", if (err) out else ans.ifBlank { out }, think = if (err) "" else (rs + "\n" + t0).trim())
+                          if (!err) history.add(r)
+                          bubble(r)
+                      }
+                  }.start()
+              }
+
+              private fun settings() {
+                  val p = Ai.prefs(a)
+                  val col = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(d(20), d(10), d(20), 0) }
+                  fun field(h: String, v: String): EditText = EditText(a).apply { hint = h; setText(v); setSingleLine(); textSize = 13f }.also { col.addView(it) }
+                  val u = field("Adres API", p.getString("url", Ai.DEF_URL) ?: Ai.DEF_URL)
+                  val mo = field("Model", p.getString("model", Ai.DEF_MODEL) ?: Ai.DEF_MODEL)
+                  val k = field("Klucz API (puste = darmowy serwer)", p.getString("key", "") ?: "")
+                  col.addView(txt(a, "Domyślnie działa darmowy serwer bez klucza. Możesz wpisać własny, np. Gemini z darmowym kluczem z Google AI Studio: adres https://generativelanguage.googleapis.com/v1beta/openai/chat/completions i nazwę dowolnego modelu Gemini Flash.", 12f, Color.GRAY))
+                  AlertDialog.Builder(a).setTitle("Ustawienia AI").setView(col)
+                      .setPositiveButton("Zapisz") { _, _ ->
+                          p.edit().putString("url", u.text.toString().trim()).putString("model", mo.text.toString().trim())
+                              .putString("key", k.text.toString().trim()).apply()
+                      }
+                      .setNeutralButton("Darmowy domyślny") { _, _ -> p.edit().clear().apply() }
+                      .setNegativeButton("Anuluj", null).show()
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/MainActivity.kt)
+          cat > app/src/main/java/pl/siema/app/MainActivity.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewOutlineProvider
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val BG = Theme.BG
+              private val CARD = Theme.CARD
+              private val ACCENT = Color.parseColor("#3B82F6")
+              private val GRAY = Theme.DIM
+              private var pkg = ""
+              private var editor: EditText? = null
+              private var screen = "home"
+              private var chat: ChatScreen? = null
+              private var toolKind = 0
+              private lateinit var content: FrameLayout
+              private lateinit var bar: LinearLayout
+              private lateinit var barTitle: TextView
+              private lateinit var barArtist: TextView
+              private lateinit var barPlay: TextView
+              private lateinit var barLoop: TextView
+              private lateinit var barProg: ProgressBar
+              private val tick = Handler(Looper.getMainLooper())
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      try { refreshBar() } catch (_: Exception) {}
+                      tick.postDelayed(this, 500)
+                  }
+              }
+
+              private fun dp(v: Int): Int = px(v)
+              private fun bg(c: Int, r: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+              private fun tv(t: String, sp: Float, c: Int, bold: Boolean = false) = TextView(this).apply {
+                  text = t; textSize = sp; setTextColor(c); if (bold) typeface = Typeface.DEFAULT_BOLD
+              }
+              private fun btn(t: String, c: Int, w: Float = 1f, f: () -> Unit) = tv(t, 14f, Color.WHITE, true).apply {
+                  gravity = Gravity.CENTER; background = bg(c, 16); setPadding(dp(6), dp(14), dp(6), dp(14))
+                  setOnClickListener { f() }
+                  layoutParams = LinearLayout.LayoutParams(0, -2, w).apply { setMargins(dp(4), dp(10), dp(4), 0) }
+              }
+              private fun page() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(44), dp(18), dp(12))
+              }
+              private fun show(v: View) {
+                  content.removeAllViews()
+                  content.addView(v, FrameLayout.LayoutParams(-1, -1))
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = BG; window.navigationBarColor = BG
+                  val shell = FrameLayout(this).apply { setBackgroundColor(BG) }
+                  shell.addView(SnowView(this), FrameLayout.LayoutParams(-1, -1))
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  content = FrameLayout(this)
+                  col.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+                  col.addView(buildBar(), LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(8), 0, dp(8), dp(8)) })
+                  shell.addView(col, FrameLayout.LayoutParams(-1, -1))
+                  setContentView(shell)
+                  Music.start(this)
+                  refreshBar()
+                  tick.postDelayed(ticker, 500)
+                  if (getSharedPreferences("app", 0).getBoolean("seen", false)) showHome() else showWelcome()
+              }
+
+              override fun onDestroy() {
+                  tick.removeCallbacks(ticker)
+                  Music.release()
+                  super.onDestroy()
+              }
+
+              // ---------- odtwarzacz na dole ----------
+              private fun buildBar(): View {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; background = bg(Theme.CARD2, 18); setPadding(dp(12), dp(8), dp(12), dp(8))
+                  }
+                  barProg = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 1000; progressTintList = ColorStateList.valueOf(Theme.ICE)
+                  }
+                  box.addView(barProg, LinearLayout.LayoutParams(-1, dp(3)))
+                  val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(6), 0, 0) }
+                  val cover = tv("❄", 22f, Theme.ICE).apply { gravity = Gravity.CENTER; background = bg(CARD, 12) }
+                  row.addView(cover, LinearLayout.LayoutParams(dp(44), dp(44)))
+                  val info = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(dp(10), 0, dp(6), 0)
+                      setOnClickListener { lyricsDialog() }
+                  }
+                  barTitle = tv("", 14f, Color.WHITE, true).apply { setSingleLine(); ellipsize = TextUtils.TruncateAt.END }
+                  barArtist = tv("", 12f, GRAY).apply { setSingleLine(); ellipsize = TextUtils.TruncateAt.END }
+                  info.addView(barTitle); info.addView(barArtist)
+                  row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                  fun ib(t: String, f: () -> Unit): TextView = tv(t, 15f, Color.WHITE, true).apply {
+                      setPadding(dp(9), dp(8), dp(9), dp(8)); setOnClickListener { f() }
+                  }
+                  row.addView(ib("−10") { Music.skip(-10000) })
+                  barPlay = ib("⏸") { Music.toggle(); refreshBar() }
+                  row.addView(barPlay)
+                  row.addView(ib("+10") { Music.skip(10000) })
+                  barLoop = ib("🔁") { Music.toggleLoop(); refreshBar() }
+                  row.addView(barLoop)
+                  row.addView(ib("✕") { Music.pause(); bar.visibility = View.GONE })
+                  box.addView(row)
+                  bar = box
+                  return box
+              }
+
+              private fun refreshBar() {
+                  barTitle.text = Music.title
+                  barArtist.text = Music.artist
+                  barPlay.text = if (Music.playing()) "⏸" else "▶"
+                  barLoop.alpha = if (Music.loop) 1f else 0.35f
+                  barProg.progress = Music.progress()
+              }
+
+              private fun lyricsDialog() {
+                  AlertDialog.Builder(this).setTitle(Music.title + " — " + Music.artist).setMessage(Music.lyrics)
+                      .setPositiveButton("Zamknij", null)
+                      .setNeutralButton("Wybierz własny utwór") { _, _ -> pickMusic() }.show()
+              }
+
+              private fun pickMusic() {
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 9)
+              }
+
+              fun pickTool(kind: Int) {
+                  toolKind = kind
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                      .setType(if (kind == 6) "video/*" else "image/*"), 10)
+              }
+
+              fun pickFiles() {
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                      .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 8)
+              }
+
+              // ---------- powitanie ----------
+              private fun showWelcome() {
+                  screen = "welcome"
+                  val col = page()
+                  col.gravity = Gravity.CENTER_HORIZONTAL
+                  col.addView(tv("❄", 64f, Theme.ICE).apply { gravity = Gravity.CENTER })
+                  col.addView(tv("SiemaApp", 34f, Color.WHITE, true).apply { gravity = Gravity.CENTER })
+                  col.addView(tv("Twój zimowy pomocnik AI i automatyzacji", 14f, GRAY).apply {
+                      gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(16))
+                  })
+                  fun item(icon: String, title: String, desc: String) {
+                      val card = LinearLayout(this).apply {
+                          gravity = Gravity.CENTER_VERTICAL; background = bg(CARD, 18); setPadding(dp(14), dp(12), dp(14), dp(12))
+                      }
+                      card.addView(tv(icon, 28f, Color.WHITE))
+                      val c2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+                      c2.addView(tv(title, 16f, Color.WHITE, true))
+                      c2.addView(tv(desc, 13f, GRAY))
+                      card.addView(c2, LinearLayout.LayoutParams(0, -2, 1f))
+                      col.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                  }
+                  item("🤖", "AI Czat", "Pisz jak z ChatGPT czy Claude. Pomaga z kodem do Roblox, modów Minecraft i aplikacji, robi pliki do zapisania (txt, kod, zip) i rozumie zdjęcia, pliki oraz klatki z filmów.")
+                  item("📱", "Automatyzacja", "Wybierasz apkę z telefonu, wklejasz skrypt Python, a SiemaApp sam klika w odpowiednim momencie.")
+                  item("🎵", "Zimowa muzyka", "Gra w kółko, pauza, ±10 sekund, tekst utworu. Możesz dodać własną muzykę z telefonu.")
+                  item("🆓", "Za darmo", "Bez opłat i reklam. AI działa na darmowym serwerze, a możesz podpiąć też własny klucz.")
+                  val name = EditText(this).apply {
+                      hint = "Jak masz na imię?"; setHintTextColor(GRAY); setTextColor(Color.WHITE)
+                      background = bg(CARD, 14); setPadding(dp(16), dp(12), dp(16), dp(12)); setSingleLine()
+                  }
+                  col.addView(name, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+                  val go = LinearLayout(this)
+                  go.addView(btn("Zaczynamy ❄", ACCENT) {
+                      getSharedPreferences("app", 0).edit().putString("name", name.text.toString().trim()).putBoolean("seen", true).apply()
+                      showHome()
+                  })
+                  col.addView(go)
+                  show(ScrollView(this).apply { addView(col) })
+              }
+
+              // ---------- ekran główny ----------
+              private fun showHome() {
+                  screen = "home"; pkg = ""
+                  stopService(Intent(this, OverlayService::class.java))
+                  val name = getSharedPreferences("app", 0).getString("name", "") ?: ""
+                  val col = page()
+                  col.addView(tv("❄ Cześć" + (if (name.isBlank()) "" else ", " + name) + "!", 26f, Color.WHITE, true))
+                  col.addView(tv("Co dziś robimy?", 14f, GRAY).apply { setPadding(0, dp(4), 0, dp(14)) })
+                  fun card(icon: String, title: String, desc: String, f: () -> Unit) {
+                      val c = LinearLayout(this).apply {
+                          gravity = Gravity.CENTER_VERTICAL; background = bg(CARD, 20); setPadding(dp(16), dp(16), dp(16), dp(16))
+                          setOnClickListener { f() }
+                      }
+                      c.addView(tv(icon, 30f, Color.WHITE))
+                      val c2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
+                      c2.addView(tv(title, 17f, Color.WHITE, true))
+                      c2.addView(tv(desc, 13f, GRAY))
+                      c.addView(c2, LinearLayout.LayoutParams(0, -2, 1f))
+                      col.addView(c, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+                  }
+                  card("🤖", "AI Czat", "Kod, pliki, zdjęcia, filmy: pytaj o wszystko") { showChat() }
+                  card("📱", "Automatyzacja aplikacji", "Wybierz apkę i wklej skrypt Python") { showMenu() }
+                  card("🎵", "Odtwarzacz", "Pokaż odtwarzacz i włącz muzykę") { bar.visibility = View.VISIBLE; Music.play(); refreshBar() }
+                  card("📂", "Własna muzyka", "Wybierz utwór z telefonu") { pickMusic() }
+                  card("ℹ️", "O aplikacji", "Co potrafi SiemaApp") { showWelcome() }
+                  col.addView(tv("Wszystko za darmo • bez reklam", 12f, GRAY).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
+                  show(ScrollView(this).apply { addView(col) })
+              }
+
+              fun showChat() {
+                  screen = "chat"
+                  if (chat == null) chat = ChatScreen(this)
+                  show(chat!!.view())
+              }
+
+              // ---------- automatyzacja (jak wcześniej) ----------
+              private fun showMenu() {
+                  screen = "menu"
+                  pkg = ""
+                  stopService(Intent(this, OverlayService::class.java))
+                  val root = page()
+                  val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  val logo = ImageView(this).apply {
+                      setImageResource(R.mipmap.ic_launcher); scaleType = ImageView.ScaleType.CENTER_CROP
+                      background = bg(CARD, 16); outlineProvider = ViewOutlineProvider.BACKGROUND; clipToOutline = true
+                  }
+                  head.addView(logo, LinearLayout.LayoutParams(dp(60), dp(60)))
+                  val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
+                  titles.addView(tv("Automatyzacja", 26f, Color.WHITE, true))
+                  titles.addView(tv("Wybierz aplikację do automatyzacji", 14f, GRAY))
+                  head.addView(titles); root.addView(head)
+                  val search = EditText(this).apply {
+                      hint = "Szukaj aplikacji…"; setHintTextColor(GRAY); setTextColor(Color.WHITE)
+                      background = bg(CARD, 14); setPadding(dp(16), dp(12), dp(16), dp(12)); setSingleLine()
+                  }
+                  root.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18); bottomMargin = dp(10) })
+                  val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val pm = packageManager
+                  val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                      .map { Triple(it.loadLabel(pm).toString(), it.activityInfo.packageName, it.loadIcon(pm)) }
+                      .filter { it.second != packageName }.sortedBy { it.first.lowercase() }
+
+                  fun fill(q: String) {
+                      list.removeAllViews()
+                      apps.filter { it.first.contains(q, true) }.forEach { (name, p, icon) ->
+                          val has = Store.has(this, p)
+                          val card = LinearLayout(this).apply {
+                              gravity = Gravity.CENTER_VERTICAL; background = bg(CARD, 18)
+                              setPadding(dp(14), dp(12), dp(14), dp(12))
+                              addView(ImageView(this@MainActivity).apply { setImageDrawable(icon) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                              addView(LinearLayout(this@MainActivity).apply {
+                                  orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                                  addView(tv(name, 16f, Color.WHITE, true))
+                                  addView(tv(if (has) "● ma skrypt" else p, 12f, if (has) Theme.ICE else GRAY))
+                              })
+                              setOnClickListener { showEditor(p, name) }
+                          }
+                          list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                      }
+                  }
+                  fill("")
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { fill(s.toString()) }
+                      override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                  })
+                  show(root)
+              }
+
+              private fun showEditor(p: String, name: String) {
+                  screen = "editor"
+                  pkg = p
+                  val root = page()
+                  root.addView(tv(name, 24f, Color.WHITE, true))
+                  root.addView(tv("Wklej własny kod Python. Dotknij ?, żeby zobaczyć dostępne funkcje (przyciski na ekranie, tapnięcia, odczyt kolorów).", 13f, GRAY)
+                      .apply { setPadding(0, dp(6), 0, dp(12)) })
+                  editor = EditText(this).apply {
+                      setText(Store.load(this@MainActivity, p)); hint = "# tu wklej kod Python…"; setHintTextColor(GRAY)
+                      typeface = Typeface.MONOSPACE; textSize = 12f
+                      setTextColor(Color.rgb(200, 255, 220)); background = bg(CARD, 14); gravity = Gravity.TOP
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                  }
+                  root.addView(editor, LinearLayout.LayoutParams(-1, 0, 1f))
+                  val row = LinearLayout(this)
+                  row.addView(btn("Zapisz", Color.parseColor("#2D2D4A")) { save(); toast("Zapisano") })
+                  row.addView(btn("Przykład", Color.parseColor("#2D2D4A")) { editor!!.setText(Store.EXAMPLE) })
+                  row.addView(btn("?", Color.parseColor("#2D2D4A"), 0.5f) { help() })
+                  row.addView(btn("▶ Uruchom", ACCENT, 1.3f) { run() })
+                  root.addView(row)
+                  show(root)
+              }
+
+              private fun help() {
+                  AlertDialog.Builder(this).setTitle("Funkcje w kodzie").setMessage(
+                      "tap(x, y) – klik (piksele)\n" +
+                      "tapf(fx, fy) – klik (ułamki ekranu 0..1)\n" +
+                      "swipe(x1, y1, x2, y2, ms) – przesunięcie\n" +
+                      "pixel(x, y) – kolor (r, g, b) z ekranu\n" +
+                      "size() – (szerokość, wysokość)\n" +
+                      "button(\"tekst\", funkcja) – przycisk na ekranie\n" +
+                      "label(\"tekst\") → id, set_text(id, \"tekst\")\n" +
+                      "toast(\"tekst\"), sleep(s), running(), foreground()\n" +
+                      "\n" +
+                      "Klikanie działa tylko gdy wybrana aplikacja jest na ekranie. Przycisk STOP przerywa kod."
+                  ).setPositiveButton("OK", null).show()
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              private fun save() = Store.save(this, pkg, editor!!.text.toString())
+
+              private fun run() {
+                  save()
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Zezwól na wyświetlanie nad innymi aplikacjami")
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return
+                  }
+                  if (ClickService.inst == null) {
+                      toast("Włącz SiemaApp w Ułatwieniach dostępu")
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); return
+                  }
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 7)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(rq: Int, rc: Int, data: Intent?) {
+                  super.onActivityResult(rq, rc, data)
+                  if (rq == 7 && rc == RESULT_OK && data != null) {
+                      startForegroundService(Intent(this, OverlayService::class.java)
+                          .putExtra("code", rc).putExtra("data", data).putExtra("pkg", pkg))
+                      packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
+                  }
+                  if (rq == 8 && rc == RESULT_OK && data != null) {
+                      val l = ArrayList<Uri>()
+                      val cd = data.clipData
+                      if (cd != null) { for (i in 0 until cd.itemCount) l.add(cd.getItemAt(i).uri) }
+                      else data.data?.let { l.add(it) }
+                      chat?.onPicked(l)
+                  }
+                  if (rq == 10 && rc == RESULT_OK && data?.data != null) chat?.runTool(toolKind, data.data!!)
+                  if (rq == 9 && rc == RESULT_OK && data?.data != null) {
+                      if (Music.loadUri(this, data.data!!)) { bar.visibility = View.VISIBLE; refreshBar() }
+                      else toast("Nie udało się odtworzyć tego pliku")
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() {
+                  when (screen) {
+                      "editor" -> showMenu()
+                      "home", "welcome" -> super.onBackPressed()
+                      else -> showHome()
+                  }
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Store.kt)
+          cat > app/src/main/java/pl/siema/app/Store.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.content.Context
+
+          object Store {
+              private fun p(c: Context) = c.getSharedPreferences("scripts", Context.MODE_PRIVATE)
+              fun has(c: Context, pkg: String): Boolean = !p(c).getString(pkg, "").isNullOrBlank()
+              fun load(c: Context, pkg: String): String = p(c).getString(pkg, "") ?: ""
+              fun save(c: Context, pkg: String, code: String) { p(c).edit().putString(pkg, code).apply() }
+
+              const val EXAMPLE = """# Przykład: przycisk na ekranie włącza i wyłącza klikanie środka ekranu
+          klik = False
+
+          def przelacz():
+              global klik
+              klik = not klik
+              toast("Klikanie: " + ("włączone" if klik else "wyłączone"))
+
+          button("Start/Stop", przelacz)
+
+          while running():
+              if klik:
+                  tapf(0.5, 0.5)
+              sleep(1)
+          """
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/Bridge.kt)
+          cat > app/src/main/java/pl/siema/app/Bridge.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.media.Image
+
+          // Funkcje wywoływane z Pythona (siema.py)
+          object Bridge {
+              @Volatile var svc: OverlayService? = null
+              @Volatile var pkg = ""
+              @Volatile var W = 0
+              @Volatile var H = 0
+              private val lock = Any()
+              private var img: Image? = null
+
+              fun setFrame(i: Image) = synchronized(lock) {
+                  try { img?.close() } catch (_: Exception) {}
+                  img = i
+              }
+
+              fun release() = synchronized(lock) {
+                  try { img?.close() } catch (_: Exception) {}
+                  img = null
+              }
+
+              @JvmStatic fun pixel(x: Int, y: Int): IntArray? = synchronized(lock) {
+                  val i = img
+                  if (i == null || x < 0 || y < 0 || x >= W || y >= H) null
+                  else {
+                      val p = i.planes[0]
+                      val o = y * p.rowStride + x * p.pixelStride
+                      val b = p.buffer
+                      intArrayOf(b.get(o).toInt() and 255, b.get(o + 1).toInt() and 255, b.get(o + 2).toInt() and 255)
+                  }
+              }
+
+              @JvmStatic fun tap(x: Double, y: Double) {
+                  if (ClickService.fg == pkg) ClickService.inst?.tap(x.toFloat(), y.toFloat())
+              }
+
+              @JvmStatic fun swipe(x1: Double, y1: Double, x2: Double, y2: Double, ms: Int) {
+                  if (ClickService.fg == pkg)
+                      ClickService.inst?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), ms.toLong())
+              }
+
+              @JvmStatic fun width(): Int = W
+              @JvmStatic fun height(): Int = H
+              @JvmStatic fun foreground(): String = ClickService.fg
+              @JvmStatic fun toast(s: String) { svc?.toast(s) }
+              @JvmStatic fun error(s: String) { svc?.setStatus("⚠ " + s); svc?.toast(s) }
+              @JvmStatic fun button(text: String, cb: Runnable): Int = svc?.addButton(text, cb) ?: -1
+              @JvmStatic fun label(text: String): Int = svc?.addLabel(text) ?: -1
+              @JvmStatic fun setText(id: Int, text: String) { svc?.setViewText(id, text) }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/ClickService.kt)
+          cat > app/src/main/java/pl/siema/app/ClickService.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          class ClickService : AccessibilityService() {
+              companion object {
+                  @Volatile var inst: ClickService? = null
+                  @Volatile var fg = "" // pakiet aplikacji aktualnie na ekranie
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              override fun onServiceConnected() { inst = this }
+              override fun onUnbind(intent: Intent?): Boolean { inst = null; return super.onUnbind(intent) }
+              override fun onInterrupt() {}
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  val p = e?.packageName?.toString() ?: return
+                  if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                      p != packageName && p != "com.android.systemui") fg = p
+              }
+
+              fun tap(x: Float, y: Float) = main.post {
+                  val p = Path().apply { moveTo(x, y) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 20)).build()
+                  dispatchGesture(g, null, null)
+              }
+
+              fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) = main.post {
+                  val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, maxOf(ms, 1L))).build()
+                  dispatchGesture(g, null, null)
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname app/src/main/java/pl/siema/app/OverlayService.kt)
+          cat > app/src/main/java/pl/siema/app/OverlayService.kt <<'EOF_SIEMA'
+          package pl.siema.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.util.DisplayMetrics
+          import android.util.SparseArray
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.view.WindowManager.LayoutParams as LP
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.chaquo.python.Python
+          import com.chaquo.python.android.AndroidPlatform
+          import java.util.concurrent.atomic.AtomicInteger
+
+          class OverlayService : Service() {
+              private var wm: WindowManager? = null
+              private var proj: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var ht: HandlerThread? = null
+              private val ui = Handler(Looper.getMainLooper())
+              private var panel: LinearLayout? = null
+              private var box: LinearLayout? = null
+              private var status: TextView? = null
+              private val views = SparseArray<TextView>()
+              private val ids = AtomicInteger(1)
+              private var started = false
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              @Suppress("DEPRECATION")
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+                  if (i == null || started) return START_NOT_STICKY
+                  started = true
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("siema", "SiemaApp", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "siema").setContentTitle("SiemaApp działa")
+                      .setSmallIcon(android.R.drawable.ic_media_play).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  else startForeground(1, n)
+                  val code = i.getIntExtra("code", 0)
+                  val data = i.getParcelableExtra<Intent>("data")
+                  val pkg = i.getStringExtra("pkg") ?: ""
+                  Bridge.svc = this
+                  Bridge.pkg = pkg
+                  val t = HandlerThread("siema-cap")
+                  t.start()
+                  ht = t
+                  try { startCapture(code, data!!, Handler(t.looper)) }
+                  catch (e: Exception) { toast("Błąd przechwytywania ekranu: " + e.message) }
+                  buildPanel()
+                  Thread { runScript(pkg) }.start()
+                  return START_NOT_STICKY
+              }
+
+              @Suppress("DEPRECATION")
+              private fun startCapture(code: Int, data: Intent, h: Handler) {
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  val p = mpm.getMediaProjection(code, data)
+                  p.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { ui.post { stopSelf() } }
+                  }, h)
+                  proj = p
+                  val dm = DisplayMetrics()
+                  wm!!.defaultDisplay.getRealMetrics(dm)
+                  Bridge.W = dm.widthPixels
+                  Bridge.H = dm.heightPixels
+                  val r = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3)
+                  r.setOnImageAvailableListener({ rd ->
+                      try { rd.acquireLatestImage()?.let { Bridge.setFrame(it) } } catch (_: Exception) {}
+                  }, h)
+                  reader = r
+                  vd = p.createVirtualDisplay("siema", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, h)
+              }
+
+              private fun mk(t: String, f: () -> Unit): TextView = TextView(this).apply {
+                  text = t; textSize = 12f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+                  setPadding(px(12), px(8), px(12), px(8))
+                  background = GradientDrawable().apply { setColor(Color.parseColor("#2D4A7A")); cornerRadius = px(10).toFloat() }
+                  setOnClickListener { f() }
+                  layoutParams = LinearLayout.LayoutParams(-2, -2).apply { topMargin = px(6); rightMargin = px(6) }
+              }
+
+              private fun buildPanel() {
+                  val w = wm ?: return
+                  val p = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(px(10), px(8), px(10), px(10))
+                      background = GradientDrawable().apply { setColor(Color.argb(230, 11, 20, 36)); cornerRadius = px(16).toFloat() }
+                  }
+                  val head = TextView(this).apply {
+                      text = "❄ SiemaApp (przeciągnij)"; setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                  }
+                  val st = TextView(this).apply { text = "start…"; setTextColor(Color.parseColor("#8FA8C8")); textSize = 11f }
+                  val bx = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val row = LinearLayout(this)
+                  row.addView(mk("■ STOP") { stopScript() })
+                  row.addView(mk("✕") { stopSelf() })
+                  p.addView(head); p.addView(st); p.addView(bx); p.addView(row)
+                  val lp = LP(LP.WRAP_CONTENT, LP.WRAP_CONTENT, LP.TYPE_APPLICATION_OVERLAY,
+                      LP.FLAG_NOT_FOCUSABLE or LP.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START; x = 20; y = 220
+                  }
+                  var sx = 0; var sy = 0; var tx = 0f; var ty = 0f
+                  head.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = sx + (e.rawX - tx).toInt(); lp.y = sy + (e.rawY - ty).toInt()
+                              w.updateViewLayout(p, lp)
+                          }
+                      }
+                      true
+                  }
+                  w.addView(p, lp)
+                  panel = p; box = bx; status = st
+              }
+
+              private fun runScript(pkg: String) {
+                  try {
+                      if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+                      setStatus("działa…")
+                      Python.getInstance().getModule("siema").callAttr("run", Store.load(this, pkg), pkg)
+                      setStatus("zakończono")
+                  } catch (e: Exception) { Bridge.error(e.message ?: "błąd") }
+              }
+
+              private fun stopScript() {
+                  try { Python.getInstance().getModule("siema").callAttr("stop") } catch (_: Exception) {}
+                  setStatus("zatrzymano")
+              }
+
+              fun addButton(text: String, cb: Runnable): Int {
+                  val id = ids.getAndIncrement()
+                  ui.post { box?.let { b -> val v = mk(text) { cb.run() }; views.put(id, v); b.addView(v) } }
+                  return id
+              }
+
+              fun addLabel(text: String): Int {
+                  val id = ids.getAndIncrement()
+                  ui.post {
+                      box?.let { b ->
+                          val v = TextView(this).apply { this.text = text; setTextColor(Color.WHITE); textSize = 12f }
+                          views.put(id, v); b.addView(v)
+                      }
+                  }
+                  return id
+              }
+
+              fun setViewText(id: Int, t: String) { ui.post { views.get(id)?.text = t } }
+              fun setStatus(s: String) { ui.post { status?.text = s } }
+              fun toast(s: String) { ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() } }
+
+              override fun onDestroy() {
+                  stopScript()
+                  Bridge.svc = null
+                  try { panel?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  try { vd?.release() } catch (_: Exception) {}
+                  try { reader?.close() } catch (_: Exception) {}
+                  try { proj?.stop() } catch (_: Exception) {}
+                  Bridge.release()
+                  try { ht?.quitSafely() } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF_SIEMA
+          mkdir -p $(dirname gen_music.py)
+          cat > gen_music.py <<'EOF_SIEMA'
+          import wave, math, struct
+          sr = 22050
+          beat = 0.7
+          bar = beat * 4
+          bars = 16
+          n_total = int(bars * bar * sr)
+          buf = [0.0] * n_total
+
+          def hz(m):
+              return 440.0 * 2 ** ((m - 69) / 12.0)
+
+          def bell(start, dur, m, vol):
+              f = hz(m)
+              s = int(start * sr)
+              n = int(dur * sr)
+              for i in range(n):
+                  if s + i >= n_total:
+                      break
+                  t = i / sr
+                  env = math.exp(-2.6 * t) * min(1.0, t * 300)
+                  v = (math.sin(6.2831853 * f * t)
+                       + 0.45 * math.sin(6.2831853 * 2 * f * t) * math.exp(-2.0 * t)
+                       + 0.12 * math.sin(6.2831853 * 3.01 * f * t) * math.exp(-4.0 * t))
+                  buf[s + i] += v * env * vol
+
+          chords = [[57, 60, 64, 69], [53, 57, 60, 65], [48, 52, 55, 60], [55, 59, 62, 67]]
+          pattern = [0, 1, 2, 3, 2, 1, 2, 1]
+          melody = [[76, 74, 72, 69], [72, 74, 77, 74], [76, 79, 76, 72], [74, 71, 67, 71]]
+
+          for b in range(bars):
+              ch = chords[b % 4]
+              t0 = b * bar
+              for k, idx in enumerate(pattern):
+                  bell(t0 + k * beat / 2, 1.6, ch[idx] + 12, 0.16)
+              bell(t0, 2.8, ch[0] - 12, 0.22)
+              if b >= 8:
+                  for k, m in enumerate(melody[b % 4]):
+                      bell(t0 + k * beat, 2.0, m, 0.24)
+
+          fade = int(0.4 * sr)
+          for i in range(fade):
+              buf[n_total - 1 - i] *= i / fade
+          peak = max(abs(x) for x in buf) or 1.0
+          w = wave.open("zima.wav", "wb")
+          w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+          w.writeframes(b"".join(struct.pack("<h", int(x / peak * 0.8 * 32767)) for x in buf))
+          w.close()
+          EOF_SIEMA
+          mkdir -p $(dirname gen_icon.py)
+          cat > gen_icon.py <<'EOF_SIEMA'
+          import zlib, struct, math
+          N = 192
+          rows = []
+          for y in range(N):
+              row = bytearray([0])
+              for x in range(N):
+                  dx = x - N / 2 + 0.5
+                  dy = y - N / 2 + 0.5
+                  r = math.hypot(dx, dy)
+                  t = y / N
+                  R, G, B = int(11 + 20 * t), int(20 + 50 * t), int(60 + 90 * t)
+                  a = 255 if r <= N / 2 else 0
+                  if r < N * 0.4:
+                      for ang in (0, 60, 120):
+                          th = math.radians(ang)
+                          if abs(-dx * math.sin(th) + dy * math.cos(th)) < 4:
+                              R, G, B = 235, 245, 255
+                  row += bytes([R, G, B, a])
+              rows.append(bytes(row))
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 6, 0, 0, 0))
+                 + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+          open("ic_launcher.png", "wb").write(png)
+          EOF_SIEMA
+          mkdir -p app/src/main/res/raw app/src/main/res/mipmap-xxxhdpi
+          if [ -f muzyka.mp3 ]; then echo 'Uzywam muzyka.mp3'; cp muzyka.mp3 app/src/main/res/raw/zima.mp3; else echo 'Brak muzyka.mp3, generuje zimowa melodie'; python gen_music.py && mv zima.wav app/src/main/res/raw/zima.wav; fi
+          if [ -f icon.png ]; then cp icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png; else python gen_icon.py && mv ic_launcher.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png; fi
+      - name: Build APK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SiemaApp-apk
+          path: app/build/outputs/apk/debug/*.apk
