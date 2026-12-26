@@ -1,4 +1,4 @@
-name: Build APK Mines
+name: Build APK
 on: [push, workflow_dispatch]
 jobs:
   build:
